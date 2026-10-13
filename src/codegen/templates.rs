@@ -5,6 +5,8 @@ use super::generate::TemplateOpcode;
 use crate::ebpf;
 use crate::elf::Executable;
 use crate::error::EbpfError;
+#[cfg(not(feature = "runtime-dev"))]
+use crate::memory_management::Mapping;
 use crate::program::{JitProgram, UnsealedJitProgram};
 use crate::vm::ContextObject;
 use rand::rngs::SmallRng;
@@ -75,7 +77,7 @@ impl AuxTemplate {
 /// The island contains supporting, usually cold, code that main logic can jump to instead of
 /// generating equivalent code inline. There is one before the guest code on all targets, and
 /// further copies may be inserted as needed by the architecture (such as the aarch64 backend.)
-const ISLAND_TEMPLATE: usize = TemplateOpcode::COUNT + AuxTemplate::COUNT;
+pub(super) const ISLAND_TEMPLATE: usize = TemplateOpcode::COUNT + AuxTemplate::COUNT;
 
 pub(super) const NUM_TEMPLATES: usize = ISLAND_TEMPLATE + 1;
 
@@ -105,7 +107,7 @@ const CHECKPOINT_DUE: u32 = 1 << 31;
 const NOOP_DUE: u32 = 1 << 30;
 
 /// Likewise for an island ahead of the instruction.
-const ISLAND_DUE: u32 = 1 << 29;
+pub(super) const ISLAND_DUE: u32 = 1 << 29;
 
 pub(super) const PADDING_DUE: u32 = CHECKPOINT_DUE | NOOP_DUE | ISLAND_DUE;
 
@@ -268,7 +270,14 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
         // Templates are always written out in large chunks to employ SIMD and avoid memcpy calls.
         // This necessitates some additional padding so we don't stomp other allocations.
         let code_capacity = output_len.wrapping_add(SIZE);
-        let mut program = UnsealedJitProgram::pooled_uninit(pc_sec.len(), code_capacity);
+        let len = UnsealedJitProgram::mapping_len(pc_sec.len(), code_capacity);
+        #[cfg(feature = "runtime-dev")]
+        let mut debug_image = super::debug::DebugImage::new_jit();
+        let mapping = cfg_select! {
+            feature = "runtime-dev" => debug_image.map(len),
+            _ => Mapping::pooled(len),
+        };
+        let mut program = UnsealedJitProgram::in_mapping(mapping, pc_sec.len(), code_capacity);
 
         let text = program.text_section_mut();
         let mut at = Instantiation {
@@ -317,6 +326,8 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
         let mut program = program.seal(output_len)?;
         program.parrot = true;
         program.random_key = random_key;
+        #[cfg(feature = "runtime-dev")]
+        super::debug::finish_jit(debug_image, self, executable, &mut program);
         Ok(program)
     }
 
@@ -324,7 +335,7 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
         self.layouts[opcode.index()]
     }
 
-    fn aux_layout(&self, template: AuxTemplate) -> TemplateLayout {
+    pub(super) fn aux_layout(&self, template: AuxTemplate) -> TemplateLayout {
         self.layouts[template.index()]
     }
 
