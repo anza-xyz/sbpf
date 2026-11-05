@@ -55,6 +55,11 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
     let config = executable.get_config();
     let meter = initial_meter(bpf, vm);
     let (max_call_depth, stack_frame_size) = (config.max_call_depth, config.stack_frame_size);
+    let stack_frame_bump = if version.manual_stack_frame_bump() {
+        0
+    } else {
+        stack_frame_size as u64
+    };
     let mut frame = Frame {
         vm: std::ptr::from_mut(vm).cast(),
         exit: std::ptr::null(),
@@ -71,7 +76,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         memory_functions: host::MemoryFunctions::<C>::get(),
         function_registry: std::ptr::from_ref(executable.get_function_registry()).cast(),
         calls_remaining: max_call_depth as u64,
-        stack_frame_bump: stack_frame_size as u64,
+        stack_frame_bump,
     };
     let exit_code: u64;
     let last_pc_address: u64;

@@ -6,8 +6,8 @@ use super::*;
 use crate::codegen::generate::InterpreterGenerator;
 use crate::codegen::host::{self, HostCallStatus};
 use crate::codegen::{
-    SIG_CALL_DEPTH_EXCEEDED, SIG_CALL_OUTSIDE_TEXT_SEGMENT, SIG_DIVIDE_BY_ZERO, SIG_INVALID_INSN,
-    SIG_PROGRAM_RESULT,
+    SIG_CALL_DEPTH_EXCEEDED, SIG_CALL_OUTSIDE_TEXT_SEGMENT, SIG_DIVIDE_BY_ZERO,
+    SIG_DIVIDE_OVERFLOW, SIG_INVALID_INSN, SIG_PROGRAM_RESULT,
 };
 use crate::memory_management::{Mapping, ReadExecute};
 use dynasmrt::x64::X64Relocation;
@@ -21,17 +21,18 @@ use std::sync::LazyLock;
 pub(in crate::codegen) struct SupportingCode {
     /// `CALL_IMM` SBPFv3 onwards.
     pub(super) call_imm: u32,
-    /// `CALL_REG` SBPFv3 onwards. One helper for each register containing the callee.
+    /// `CALL_REG` of the versions that have the register of the target in the instruction (SBPFv2
+    /// and v3 onwards). One helper for each register containing the callee.
     pub(super) callx: [u32; Reg::COUNT],
     /// Syscall trampoline.
     pub(super) syscall: u32,
     /// Append registers and the pc at `RTEMP` to `vm.register_trace`.
     #[cfg(feature = "tracer")]
     pub(super) trace: u32,
-    /// SBPFv0 `CALL_IMM`.
-    pub(super) v0_call_imm: u32,
-    /// SBPFv0 `CALL_REG`.
-    pub(super) v0_callx: u32,
+    /// SBPFv0, v1 and v2 `CALL_IMM`.
+    pub(super) v0v1v2_call_imm: u32,
+    /// SBPFv0 and v1 `CALL_REG`.
+    pub(super) v0v1_callx: u32,
     /// The entrypoint to set up the machine state VM execution expects.
     pub(super) entry_point: u32,
     /// Terminate the execution after CUs have been exhausted.
@@ -69,8 +70,8 @@ impl SupportingCode {
         let mut out = Asm::new(usize::try_from(base).unwrap());
         let (meter_exceeded, invalid_insn) = Self::signals(&mut out, base);
         let call_imm = Self::call_imm(&mut out, base);
-        let v0_call_imm = Self::v0_call_imm(&mut out, base);
-        let (v0_callx, callx) = Self::callx(&mut out, base);
+        let v0v1v2_call_imm = Self::v0v1v2_call_imm(&mut out, base);
+        let (v0v1_callx, callx) = Self::callx(&mut out, base);
         let memory = MemoryHelpers::generate(&mut out, base);
         let syscall = Self::syscall(&mut out, base);
         #[cfg(feature = "tracer")]
@@ -87,8 +88,8 @@ impl SupportingCode {
         Self {
             call_imm,
             callx,
-            v0_call_imm,
-            v0_callx,
+            v0v1v2_call_imm,
+            v0v1_callx,
             syscall,
             #[cfg(feature = "tracer")]
             trace,
@@ -329,14 +330,28 @@ mod tests {
     #[test]
     fn shared_by_all_versions() {
         let supports = SupportingCode::get();
-        let divide = template_opcode(ebpf::DIV64_REG, 1, 2);
+        // `DIV64_REG` is not an instruction where `enable_pqr = true`. There `UDIV64_REG` is the
+        // same division.
+        let divide = |version: SBPFVersion| {
+            let op = if version.enable_pqr() {
+                ebpf::UDIV64_REG
+            } else {
+                ebpf::DIV64_REG
+            };
+            template_opcode(op, 1, 2)
+        };
         let call_imm = template_opcode(ebpf::CALL_IMM, 0, 0);
-        let divide_helper = supports.divide.get(DivOp::Div, Width::W64, Reg(1), Reg(2));
+        let divide_helper = supports
+            .divide
+            .get_unsigned(DivOp::Div, Width::W64, Reg(1), Reg(2));
         for (version, call_imm_helper) in [
-            (SBPFVersion::V0, supports.v0_call_imm),
+            (SBPFVersion::V0, supports.v0v1v2_call_imm),
+            (SBPFVersion::V1, supports.v0v1v2_call_imm),
+            (SBPFVersion::V2, supports.v0v1v2_call_imm),
             (SBPFVersion::V3, supports.syscall),
             (SBPFVersion::V4, supports.syscall),
         ] {
+            let divide = divide(version);
             let templates = jit_templates(version);
             let template = |opcode: TemplateOpcode| {
                 let len = templates.insn_layout(opcode).len();
