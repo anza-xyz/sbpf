@@ -627,24 +627,43 @@ pub(in crate::codegen) fn aux_template<G: Generator + ?Sized>(out: &mut G, templ
             bpf_validate_meter(out);
             terminate(out, SIG_EXECUTION_OVERRUN);
         }
-        AuxTemplate::InvalidCallTarget => {
-            // The code paths that might end up here are expected to update `next_insn`.
-            x64asm!(out; mov RTEMP, rbp => Frame[BYTE -1].next_insn);
-            #[cfg(feature = "tracer")]
-            invoke_support(out, SupportingCode::get().trace);
-            // Continues into `InvalidInsn`.
-        }
-        AuxTemplate::SigInvalidInsn => {
-            bpf_validate_meter(out);
-            terminate(out, SIG_INVALID_INSN);
-        }
-        AuxTemplate::SigMeterExceeded => terminate(out, SIG_EXCEEDED_MAX_INSTRUCTIONS),
         AuxTemplate::Noop => x64asm!(out; nop),
         AuxTemplate::MeterCheckpoint => {
             load_next_insn_addr(out);
             bpf_validate_meter(out);
         }
     }
+}
+
+/// Generate an island, returning the offsets to its entries from its start.
+pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEntries {
+    let start = out.offset();
+    let [end, exceeded] = [(); 2].map(|()| out.new_dynamic_label());
+    x64asm!(out; jmp BYTE =>end);
+
+    let invalid_call_target = out.offset();
+    x64asm!(out; mov RTEMP, rbp => Frame[BYTE -1].next_insn);
+    #[cfg(feature = "tracer")]
+    invoke_support(out, SupportingCode::get().trace);
+
+    let sig_invalid_insn = out.offset();
+    // If the budget was already exceeded at this point, that takes precedence.
+    x64asm!(out
+        ; cmp RTEMP, RMETER
+        ; ja BYTE =>exceeded
+        ;; terminate(out, SIG_INVALID_INSN)
+        ; =>exceeded
+    );
+
+    let sig_meter_exceeded = out.offset();
+    terminate(out, SIG_EXCEEDED_MAX_INSTRUCTIONS);
+
+    out.dynamic_label(end);
+    let mut entries = [0; IslandEntry::COUNT];
+    entries[IslandEntry::InvalidCallTarget as usize] = invalid_call_target.wrapping_sub(start);
+    entries[IslandEntry::SigInvalidInsn as usize] = sig_invalid_insn.wrapping_sub(start);
+    entries[IslandEntry::SigMeterExceeded as usize] = sig_meter_exceeded.wrapping_sub(start);
+    entries
 }
 
 /// [`Generator::bpf_taken_branch`] for JIT templates.

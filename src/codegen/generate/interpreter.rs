@@ -29,13 +29,11 @@ pub(in crate::codegen) struct Interpreter {
 pub(in crate::codegen) struct InterpreterGenerator {
     buffer: Mapping,
     relocs: LabelRelocs<arch::Relocation>,
+    /// Location of the latest island entries.
+    island: Option<arch::IslandEntries>,
     offset: usize,
     version: SBPFVersion,
     opcode: TemplateOpcode,
-    /// Is the code generated for this instruction terminal?
-    ///
-    /// No further instructions other than the epilogue expected to appear after this point.
-    terminal: bool,
 }
 
 impl InterpreterGenerator {
@@ -57,16 +55,15 @@ impl InterpreterGenerator {
             version,
             buffer,
             relocs: LabelRelocs::new(),
+            island: None,
             offset: 0,
             opcode: TemplateOpcode(0),
-            terminal: false,
         }
     }
 }
 
 impl Generator for InterpreterGenerator {
     fn extend(&mut self, buffer: &[u8]) {
-        assert!(!self.terminal);
         let step_capacity = 1usize << Self::STEP_SIZE_LOG2;
         let remaining_capacity = step_capacity
             .checked_sub(self.offset % step_capacity)
@@ -89,7 +86,12 @@ impl Generator for InterpreterGenerator {
         ref_offset: u8,
         kind: u8,
     ) {
-        let target = arch::interpreter_global(name);
+        let entry = arch::IslandEntry::of_global(name)
+            .unwrap_or_else(|| panic!("global reference to an unknown symbol {}", name));
+        let island = self
+            .island
+            .expect("the island precedes the code that refers to it");
+        let target = island[entry as usize];
         let patch =
             PatchFields::<arch::Relocation>::new(target_offset, field_offset, ref_offset, kind)
                 .at(self.offset);
@@ -99,10 +101,9 @@ impl Generator for InterpreterGenerator {
         );
         let base = self.buffer.as_ptr() as usize;
         let field = &mut self.buffer[patch.range(0)];
-        let target = target.wrapping_sub(base);
         patch
             .patch(field, base, target)
-            .expect("global label out of reach of the interpreter");
+            .expect("island out of reach of the interpreter");
     }
 
     fn template_reloc(&mut self, _: TemplateRelocationKind, _: isize, _: u8, _: u8, _: u8) {
@@ -139,7 +140,6 @@ impl Generator for InterpreterGenerator {
 
     fn bpf_taken_branch(&mut self, next_insn_in_temp: bool) {
         arch::interpreter_taken_branch(self, next_insn_in_temp);
-        self.terminal = true;
     }
 
     fn meter_checked(&mut self) {
@@ -169,8 +169,12 @@ fn generate_interpreter(version: SBPFVersion) -> Interpreter {
         let step_start = InterpreterGenerator::step_offset(opcode);
         generator.opcode = opcode;
         generator.offset = step_start;
+        if opcode.op() == 0 {
+            let start = generator.offset;
+            generator.island =
+                Some(arch::island(&mut generator).map(|entry| start.wrapping_add(entry)));
+        }
         arch::bpf_insn(&mut generator);
-        generator.terminal = false;
         arch::interpreter_dispatch(&mut generator);
         let step_len = generator.offset.checked_sub(step_start).unwrap();
         assert!(
