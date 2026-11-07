@@ -436,15 +436,23 @@ macro_rules! test_interpreter_and_jit {
             result_interpreter,
             $crate::error::ProgramResult::Err($crate::error::EbpfError::ExceededMaxInstructions)
         );
-        #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
-        for parrot in [false, true] {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        for parrot in cfg_select! {
+            all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64") => { [false, true] }
+            _ => { [true] }
+        } {
             let mode_name = if parrot { "parrot jit" } else { "jit" };
             context_object.remaining = original_budget;
             let mut jit_input_mem = original_input_mem.clone();
             let compilation_result = if parrot {
                 $executable.parrot_compile()
             } else {
-                $executable.jit_compile()
+                cfg_select! {
+                    all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64") => {
+                        $executable.jit_compile()
+                    }
+                    _ => { unreachable!() }
+                }
             };
             use $crate::memory_region::HostBuffer;
             let mem = match host_buffer {

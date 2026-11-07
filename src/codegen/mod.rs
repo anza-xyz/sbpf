@@ -11,13 +11,23 @@
 //!
 //! TODO: write full README.md for this.
 
+// The only aid so far checks the stack alignment, which aarch64 does in hardware.
+#[cfg(target_arch = "x86_64")]
 mod debug;
 mod generate;
 mod host;
 mod templates;
-mod x64;
 
-use x64 as arch;
+cfg_select! {
+    target_arch = "x86_64" => {
+        mod x64;
+        use x64 as arch;
+    }
+    target_arch = "aarch64" => {
+        mod aarch64;
+        use aarch64 as arch;
+    }
+}
 
 pub use arch::host_supported;
 pub use generate::jit_templates;
