@@ -29,6 +29,7 @@ fn generate_load(out: &mut Asm, size: AccessSize, failed: DynamicLabel) -> usize
     let slow = out.new_dynamic_label();
     let first_attempt = host::FirstAttempts::LOAD[size as usize] as *const u8 as i64;
     let offset = i8::try_from(size.load_offset()).unwrap();
+    save_rinsn(out);
     push_for_sysv64_call(out);
     x64asm!(out
         ;; vm_address(out, frame_operand(0))
@@ -40,7 +41,7 @@ fn generate_load(out: &mut Asm, size: AccessSize, failed: DynamicLabel) -> usize
         ; jz =>slow
         ;; pop_after_sysv64_call(out)
         ; mov RTEMP, rax
-        ; ret
+        ;; restore_rinsn_and_return(out)
 
         ; =>slow
         ;; reload_next_insn(out)
@@ -55,7 +56,7 @@ fn generate_load(out: &mut Asm, size: AccessSize, failed: DynamicLabel) -> usize
         ;; pop_after_sysv64_call(out)
         ; jne =>failed
         ; mov RTEMP, rax
-        ; ret
+        ;; restore_rinsn_and_return(out)
     );
     start
 }
@@ -85,6 +86,7 @@ fn generate_store(
     // `store` checks the budget only before invoking the access violation handler, but a store
     // past the budget must not reach memory on the fast path either.
     validate_meter(out);
+    save_rinsn(out);
     push_for_sysv64_call(out);
     x64asm!(out
         ;; operands(out)
@@ -95,7 +97,7 @@ fn generate_store(
         ; test al, al
         ; jz =>slow
         ;; pop_after_sysv64_call(out)
-        ; ret
+        ;; restore_rinsn_and_return(out)
 
         ; =>slow
         ;; reload_next_insn(out)
@@ -110,7 +112,7 @@ fn generate_store(
         ; cmp al, HostCallStatus::Ok as i8
         ;; pop_after_sysv64_call(out)
         ; jne =>failed
-        ; ret
+        ;; restore_rinsn_and_return(out)
     );
     start
 }

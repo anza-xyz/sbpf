@@ -36,6 +36,7 @@ pub(super) fn generate(out: &mut Asm, entries: &mut SupportEntries) {
 fn div_mod(out: &mut Asm, op: DivOp, width: Width) {
     let (dividend, divisor) = (frame_operand(0), frame_operand(1));
     let zero = out.new_dynamic_label();
+    save_rinsn(out);
     match width {
         Width::W64 => x64asm!(out
             ; cmp QWORD [BYTE divisor + rbp], BYTE 0
@@ -65,7 +66,7 @@ fn div_mod(out: &mut Asm, op: DivOp, width: Width) {
     }
     x64asm!(out
         ; pop rdx
-        ; ret
+        ;; restore_rinsn_and_return(out)
         ; =>zero
         ;; validate_meter(out)
         ;; terminate(out, SIG_DIVIDE_BY_ZERO)
@@ -81,6 +82,7 @@ fn div_mod(out: &mut Asm, op: DivOp, width: Width) {
 fn signed_div_rem(out: &mut Asm, op: DivOp, width: Width, imm: bool) {
     let dividend = frame_operand(0);
     let [zero, overflow, divide] = std::array::from_fn(|_| out.new_dynamic_label());
+    save_rinsn(out);
     match width {
         Width::W64 => x64asm!(out; mov rax, [BYTE dividend + rbp]),
         Width::W32 => x64asm!(out; mov eax, [BYTE dividend + rbp]),
@@ -163,7 +165,7 @@ fn signed_div_rem(out: &mut Asm, op: DivOp, width: Width, imm: bool) {
             // Dropping the saved `RTEMP`, which the result replaces.
             ; pop RTEMP
             ; mov RTEMP, rax
-            ; ret
+            ;; restore_rinsn_and_return(out)
             ; =>overflow
             ; pop RTEMP
             ;; validate_meter(out)
@@ -172,7 +174,7 @@ fn signed_div_rem(out: &mut Asm, op: DivOp, width: Width, imm: bool) {
     } else {
         x64asm!(out
             ; mov RTEMP, rax
-            ; ret
+            ;; restore_rinsn_and_return(out)
             ; =>overflow
             ;; validate_meter(out)
             ;; terminate(out, SIG_DIVIDE_OVERFLOW)

@@ -744,15 +744,10 @@ fn invoke_support<G: Generator + ?Sized>(
     for (index, &reg) in operands.iter().enumerate() {
         x64asm!(out; mov [BYTE frame_operand(index) + rbp], Rq(reg));
     }
-    // Every other register holds something, so `RINSN` makes room for the target. The JIT code
-    // does not need to be within reach of a 32-bit displacement from the supports.
-    let support_addr = SupportingCode::get().address(support);
-    x64asm!(out
-        ; push RINSN
-        ; mov eax, DWORD support_addr as i32
-        ; call rax
-        ; pop RINSN
-    );
+    // `call rel32`, to the latest copy of the supporting code.
+    out.push(0xe8);
+    out.push_i32(0);
+    out.support_reloc(support, 0, 4, 0, RELATIVE_DWORD);
     if let Some(reg) = result {
         x64asm!(out; mov Rq(reg), RTEMP);
     }

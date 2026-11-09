@@ -161,7 +161,7 @@ pub(super) use insn::{
 pub(super) use relocation::{
     TemplateRelocation, TemplateRelocationKind, MAX_JIT_TEMPLATE_SIZE, MAX_RELOCATIONS,
 };
-use supporting_code::{SupportEntry, SupportingCode};
+pub(super) use supporting_code::{SupportEntries, SupportEntry, SupportingCode};
 
 /// Declare a function or a function pointer type with the ABI of the host functions that the
 /// generated code calls.
@@ -175,6 +175,13 @@ pub(super) use host_abi;
 
 /// The JIT output gets an island at most this many bytes apart.
 pub(super) const ISLAND_INTERVAL: usize = 1 << 30;
+
+/// The JIT output gets a copy of the [`SupportingCode`] at most this many bytes apart, so that the
+/// relative `call`s to it reach.
+pub(super) const SUPPORTS_INTERVAL: usize = 1 << 30;
+
+/// The alignment of the copies of the [`SupportingCode`].
+pub(super) const SUPPORTS_ALIGNMENT: usize = 16;
 
 /// The entries of an island.
 ///
@@ -223,3 +230,6 @@ pub(super) const TRAP_FILL: u8 = 0xcc;
 
 /// The encoding of an absolute 32-bit relocation, for `Generator::template_reloc`.
 const ABSOLUTE_DWORD: u8 = 0xc2;
+
+/// The encoding of a relative 32-bit relocation, for `Generator::support_reloc`.
+const RELATIVE_DWORD: u8 = 0x02;

@@ -28,7 +28,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
     let version = executable.get_sbpf_version();
     let (bpf_vm_addr, bpf) = executable.get_text_bytes();
     let pc = vm.registers[11] as usize;
-    let (start_addr, insn, jit_pc_section, code) = match jit {
+    let (start_addr, insn, jit_pc_section, code, supports) = match jit {
         Some(program) => {
             let (pc_section, text_section) = (program.pc_section(), program.text_section());
             (
@@ -37,6 +37,9 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
                     .wrapping_add(ebpf::INSN_SIZE.wrapping_add(program.random_key as usize)),
                 pc_section.as_ptr(),
                 text_section.as_ptr(),
+                text_section
+                    .as_ptr()
+                    .wrapping_add(generate::jit_templates(version).first_supports()),
             )
         }
         None => {
@@ -49,10 +52,12 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
                     .wrapping_add(pc.wrapping_add(1).wrapping_mul(ebpf::INSN_SIZE)),
                 std::ptr::null(),
                 generate::interpreter(version).steps.as_ptr(),
+                generate::interpreter(version).supports(),
             )
         }
     };
-    let entry_point = SupportingCode::get().address(SupportEntry::EntryPoint);
+    let entry_point =
+        supports.wrapping_add(SupportingCode::get().entries[SupportEntry::EntryPoint as usize]);
     let config = executable.get_config();
     let meter = initial_meter(bpf, vm);
     let (max_call_depth, stack_frame_size) = (config.max_call_depth, config.stack_frame_size);

@@ -48,7 +48,7 @@ impl SupportingCode {
             ; add RTEMP, [BYTE frame!(code) + rbp]
             ; add rax, BYTE ebpf::INSN_SIZE as i8
             ; mov [BYTE frame!(next_insn) + rbp], rax
-            ; mov RINSN, [rsp + 16]
+            ; mov RINSN, [rsp + 8] // Saved by `save_rinsn`, above the `push` of `RTEMP`.
             ; jmp =>resolved
 
             ; =>interpreted
@@ -83,7 +83,7 @@ impl SupportingCode {
             // limit.
             ; add RMETER, RTEMP
             ; add QWORD [BYTE frame!(calls_remaining) + rbp], 1
-            ; ret
+            ;; restore_rinsn_and_return(out)
 
             ; =>outside
             ;; terminate(out, SIG_CALL_OUTSIDE_TEXT_SEGMENT)
@@ -96,6 +96,7 @@ impl SupportingCode {
     pub(super) fn call_imm(out: &mut Asm) -> usize {
         let start = entry(out);
         let invalid = out.new_dynamic_label();
+        save_rinsn(out);
         validate_meter(out);
         x64asm!(out
             ; movsxd rax, DWORD [RTEMP - 4]
@@ -114,6 +115,7 @@ impl SupportingCode {
     /// Returns the offsets of [`SupportEntry::V0V1Callx`] and [`SupportEntry::Callx`].
     pub(super) fn callx(out: &mut Asm) -> (usize, usize) {
         let callx = entry(out);
+        save_rinsn(out);
         x64asm!(out
             ; mov rax, [BYTE frame_operand(0) + rbp]
             ;; validate_meter(out)
@@ -127,6 +129,7 @@ impl SupportingCode {
         let v0v1_callx = entry(out);
         let [invalid, stubs, common] = [(); 3].map(|()| out.new_dynamic_label());
         let last_register = (GPREG_MAP.len() as i32).checked_sub(1).unwrap();
+        save_rinsn(out);
         x64asm!(out
             ; mov eax, [RTEMP - 4]
             ; cmp eax, last_register
@@ -166,6 +169,7 @@ impl SupportingCode {
     pub(super) fn v0v1v2_call_imm(out: &mut Asm) -> usize {
         let start = entry(out);
         let [not_internal, failed] = [(); 2].map(|()| out.new_dynamic_label());
+        save_rinsn(out);
         x64asm!(out
             ;; validate_meter(out)
             ;; spill_for_sysv64_call(out)
@@ -193,7 +197,7 @@ impl SupportingCode {
             ; cmp dl, HostCallStatus::Ok as i8
             ;; reload_after_sysv64_call(out)
             ; jne =>failed
-            ; ret
+            ;; restore_rinsn_and_return(out)
 
             ; =>failed
             ;; terminate(out, SIG_PROGRAM_RESULT)
@@ -204,6 +208,7 @@ impl SupportingCode {
     pub(super) fn syscall(out: &mut Asm) -> usize {
         let start = entry(out);
         let failed = out.new_dynamic_label();
+        save_rinsn(out);
         validate_meter(out);
         spill_for_sysv64_call(out);
         x64asm!(out
@@ -223,7 +228,7 @@ impl SupportingCode {
             ; cmp dl, HostCallStatus::Ok as i8
             ;; reload_after_sysv64_call(out)
             ; jne =>failed
-            ; ret
+            ;; restore_rinsn_and_return(out)
 
             ; =>failed
             ;; terminate(out, SIG_PROGRAM_RESULT)

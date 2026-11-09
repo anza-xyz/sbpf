@@ -1,6 +1,11 @@
-//! Code shared by the JIT and the interpreters of all SBPF versions, generated once into its own
-//! executable memory below 2 GiB, so that it can be called with a more concise instruction
-//! sequence.
+//! Code shared by the JIT and the interpreters of all SBPF versions.
+//!
+//! It is generated once, and a copy of it is placed within reach of a relative `call` from the code
+//! calling it: once after the interpreter steps, and every [`SUPPORTS_INTERVAL`] bytes in the JIT
+//! output. A relative `call` is predicted much better than an indirect one through a register.
+//!
+//! The supporting code is self-contained: unlike the templates it does not use the islands, which
+//! may be placed much more frequently than the supporting code is.
 
 use super::*;
 use crate::codegen::generate::InterpreterGenerator;
@@ -9,26 +14,24 @@ use crate::codegen::{
     SIG_CALL_DEPTH_EXCEEDED, SIG_CALL_OUTSIDE_TEXT_SEGMENT, SIG_DIVIDE_BY_ZERO,
     SIG_DIVIDE_OVERFLOW, SIG_INVALID_INSN, SIG_PROGRAM_RESULT,
 };
-use crate::memory_management::{Mapping, ReadExecute};
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler};
 use std::sync::LazyLock;
 
 /// The supporting code, see the module documentation.
 pub(in crate::codegen) struct SupportingCode {
-    /// Position independent machine code.
-    code: Mapping<ReadExecute>,
+    /// Position independent machine code, to be placed at a [`SUPPORTS_ALIGNMENT`] aligned
+    /// address.
+    pub(in crate::codegen) code: Box<[u8]>,
     /// The offset of each [`SupportEntry`] in `code`.
-    entries: SupportEntries,
+    pub(in crate::codegen) entries: SupportEntries,
 }
 
 /// The routines of the supporting code, called with `invoke_support`.
 ///
 /// All routines expect `RTEMP` to contain the address of the next BPF instruction (cf.
 /// `load_next_insn_addr`.) The call site passes the operands in the order listed in
-/// [`Frame::operands`], and the result, if any, is returned in `RTEMP`. The support must read the
-/// operands before it runs anything that may call another support, such as the BPF code of an
-/// internal call.
+/// [`Frame::operands`] (see [`save_rinsn`]), and the result, if any, is returned in `RTEMP`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(in crate::codegen) enum SupportEntry {
@@ -146,17 +149,13 @@ pub(super) type Asm = VecAssembler<X64Relocation>;
 static SUPPORTING_CODE: LazyLock<SupportingCode> = LazyLock::new(SupportingCode::generate);
 
 impl SupportingCode {
-    /// How much memory we need for the supports. Increase as needed.
-    const LEN: usize = 256 * 1024;
-
     pub(in crate::codegen) fn get() -> &'static SupportingCode {
         &SUPPORTING_CODE
     }
 
-    /// The address of `entry`, which is within the first 2 GiB.
-    pub(in crate::codegen) fn address(&self, entry: SupportEntry) -> u32 {
-        let address = (self.code.as_ptr() as usize).wrapping_add(self.entries[entry as usize]);
-        u32::try_from(address).expect("supports in the first 2 GiB")
+    /// The offsets of the entries of a copy at `start`.
+    pub(in crate::codegen) fn at(&self, start: usize) -> SupportEntries {
+        self.entries.map(|entry| start.wrapping_add(entry))
     }
 
     fn generate() -> SupportingCode {
@@ -183,21 +182,34 @@ impl SupportingCode {
         let code = out
             .finalize()
             .expect("failed to resolve the supporting code");
-        let mut mapping = Mapping::sub2g(Self::LEN);
-        mapping
-            .get_mut(..code.len())
-            .expect("supporting code is too long!")
-            .copy_from_slice(&code);
         Self {
-            code: mapping.protect(),
+            code: code.into_boxed_slice(),
             entries,
         }
     }
 }
 
+/// The start of a support: save `RINSN`, freeing `rax`.
+///
+/// The supports preserve `RINSN`, so that the call site has nothing to restore. The call site
+/// passes the operands in [`Frame::operands`] (see `invoke_support`), which the support must read
+/// before it runs anything that may call another support, such as the BPF code of an internal call.
+pub(super) fn save_rinsn(out: &mut Asm) {
+    x64asm!(out; push RINSN);
+}
+
+/// The end of a support: restore `RINSN` and return. Does not touch the flags.
+pub(super) fn restore_rinsn_and_return(out: &mut Asm) {
+    x64asm!(out
+        ; pop RINSN
+        ; ret
+    );
+}
+
 /// Start the code for the next support function in `out`, returning its offset.
 pub(super) fn entry(out: &mut Asm) -> usize {
     x64asm!(out; .align 16);
+    const { assert!(SUPPORTS_ALIGNMENT.is_multiple_of(16)) };
     out.offset().0
 }
 
@@ -236,6 +248,7 @@ fn validate_meter(out: &mut Asm) {
 impl SupportingCode {
     fn trace(out: &mut Asm) -> usize {
         let start = entry(out);
+        save_rinsn(out);
         spill_for_sysv64_call(out);
         for reg in Reg::ALL {
             if BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) == 0 {
@@ -253,7 +266,7 @@ impl SupportingCode {
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; call rax
             ;; reload_after_sysv64_call(out)
-            ; ret
+            ;; restore_rinsn_and_return(out)
         );
         start
     }
@@ -390,13 +403,20 @@ fn debug_assert_bpf_call_stack_alignment(out: &mut Asm) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::generate::{interpreter_step, jit_templates, TemplateOpcode};
+    use crate::codegen::generate::{interpreter, interpreter_step, jit_templates, TemplateOpcode};
     use crate::program::SBPFVersion;
 
-    fn contains_address(code: &[u8], address: u32) -> bool {
-        // `mov eax, imm32`, see `invoke_support`.
-        let mov = [&[0xb8][..], &address.to_le_bytes()].concat();
-        code.windows(mov.len()).any(|window| window == mov)
+    /// Whether `code`, which is at `at`, has a relative call to `address`.
+    fn calls_address(code: &[u8], at: usize, address: usize) -> bool {
+        code.windows(5).enumerate().any(|(position, window)| {
+            let rel = i32::from_le_bytes([window[1], window[2], window[3], window[4]]);
+            window[0] == 0xe8
+                && at
+                    .wrapping_add(position)
+                    .wrapping_add(5)
+                    .wrapping_add(rel as isize as usize)
+                    == address
+        })
     }
 
     fn template_opcode(op: u8, dst: u8, src: u8) -> TemplateOpcode {
@@ -417,7 +437,7 @@ mod tests {
             template_opcode(op, 1, 2)
         };
         let call_imm = template_opcode(ebpf::CALL_IMM, 0, 0);
-        let divide_support = supports.address(SupportEntry::divide(DivOp::Div, Width::W64));
+        let divide_support = SupportEntry::divide(DivOp::Div, Width::W64);
         for (version, call_imm_support) in [
             (SBPFVersion::V0, SupportEntry::V0V1V2CallImm),
             (SBPFVersion::V1, SupportEntry::V0V1V2CallImm),
@@ -425,26 +445,28 @@ mod tests {
             (SBPFVersion::V3, SupportEntry::Syscall),
             (SBPFVersion::V4, SupportEntry::Syscall),
         ] {
-            let call_imm_support = supports.address(call_imm_support);
             let divide = divide(version);
             let templates = jit_templates(version);
-            let template = |opcode: TemplateOpcode| {
-                let len = templates.insn_layout(opcode).len();
-                &templates.code[opcode.index()][..len]
-            };
-            assert!(contains_address(template(divide), divide_support));
-            assert!(contains_address(template(call_imm), call_imm_support));
+            let interpreter_supports = interpreter(version).supports() as usize;
+            for (opcode, support) in [(divide, divide_support), (call_imm, call_imm_support)] {
+                // The JIT output calls the latest copy of the supporting code.
+                let layout = templates.insn_layout(opcode);
+                assert!(templates.relocations[opcode.index()]
+                    [..usize::from(layout.num_relocations)]
+                    .iter()
+                    .any(
+                        |r| matches!(r.kind(), TemplateRelocationKind::Support(s) if s == support)
+                    ));
 
-            // SAFETY: `interpreter_step` points at the start of a step in the interpreter, which
-            // is initialized, never mutated and never freed.
-            let step = |opcode| unsafe {
-                std::slice::from_raw_parts(
-                    interpreter_step(version, opcode),
-                    1 << InterpreterGenerator::STEP_SIZE_LOG2,
-                )
-            };
-            assert!(contains_address(step(divide), divide_support));
-            assert!(contains_address(step(call_imm), call_imm_support));
+                // SAFETY: `interpreter_step` points at the start of a step in the interpreter,
+                // which is initialized, never mutated and never freed.
+                let step = interpreter_step(version, opcode);
+                let code = unsafe {
+                    std::slice::from_raw_parts(step, 1 << InterpreterGenerator::STEP_SIZE_LOG2)
+                };
+                let target = interpreter_supports.wrapping_add(supports.entries[support as usize]);
+                assert!(calls_address(code, step as usize, target));
+            }
         }
     }
 }
