@@ -125,7 +125,7 @@ fn terminate(out: &mut Asm, code: i8) {
     }
     x64asm!(out
         ; mov al, code
-        ; jmp QWORD rbp => Frame[BYTE -1].exit
+        ; jmp QWORD [BYTE frame!(exit) + rbp]
     );
 }
 
@@ -148,7 +148,7 @@ impl SupportingCode {
         }
         let pc_slot = i32::try_from(host::PC_SLOT).unwrap();
         x64asm!(out
-            ; sub RTEMP, rbp => Frame[BYTE -1].text_section
+            ; sub RTEMP, [BYTE frame!(text_section) + rbp]
             ; shr RTEMP, 3
             ; dec RTEMP
             ; mov [rax + pc_slot], RTEMP
@@ -227,7 +227,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
     x64asm!(out
         ; push RTEMP
         ; push RMETER
-        ; mov rax, rbp => Frame[BYTE -1].vm
+        ; mov rax, [BYTE frame!(vm) + rbp]
     );
     for reg in Reg::ALL {
         if BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0 {
@@ -240,7 +240,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
 /// touch the flags or `rax`.
 fn reload_after_sysv64_call(out: &mut Asm) {
     // `RTEMP` is popped right after.
-    x64asm!(out; mov rcx, rbp => Frame[BYTE -1].vm);
+    x64asm!(out; mov rcx, [BYTE frame!(vm) + rbp]);
     for reg in Reg::ALL {
         if BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0 {
             load_bpf_register(out, reg);

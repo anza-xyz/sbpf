@@ -5,6 +5,7 @@ use super::generate::Reg;
 use crate::aligned_memory::Pod;
 use crate::ebpf;
 use crate::error::{EbpfError, ProgramResult};
+use crate::memory_region::MemoryMapping;
 use crate::program::{BuiltinFunction, FunctionRegistry, SBPFVersion};
 use crate::vm::{ContextObject, EbpfVm};
 
@@ -41,14 +42,6 @@ impl HostCallResult {
                 status: HostCallStatus::Ok,
             },
             ProgramResult::Err(_) => Self::failed(),
-        }
-    }
-
-    /// Success with the given value.
-    fn ok(value: u64) -> Self {
-        Self {
-            value,
-            status: HostCallStatus::Ok,
         }
     }
 }
@@ -199,27 +192,27 @@ impl AccessSize {
 
 type DummyContextObject = crate::static_analysis::DummyContextObject;
 
-/// The functions for loads and stores, which depend on the [`ContextObject`] through the access
-/// violation handler.
+/// The second attempts of the loads and stores, for when the first one (see [`FirstAttempts`])
+/// fails, as the access violation handler depends on the [`ContextObject`].
 #[repr(C)]
 pub(super) struct MemoryFunctions<C: ContextObject> {
     load: [host_abi!(fn(&mut EbpfVm<C>, u64, &mut MeterSlots) -> HostCallResult); 4],
-    store: [host_abi!(fn(&mut EbpfVm<C>, u64, u64, &mut MeterSlots) -> HostCallResult); 4],
+    store: [host_abi!(fn(&mut EbpfVm<C>, u64, u64, &mut MeterSlots) -> HostCallStatus); 4],
 }
 
 impl<C: ContextObject> MemoryFunctions<C> {
     const FUNCTIONS: Self = Self {
         load: [
-            load::<u8, C>,
-            load::<u16, C>,
-            load::<u32, C>,
-            load::<u64, C>,
+            load_slow::<u8, C>,
+            load_slow::<u16, C>,
+            load_slow::<u32, C>,
+            load_slow::<u64, C>,
         ],
         store: [
-            store::<u8, C>,
-            store::<u16, C>,
-            store::<u32, C>,
-            store::<u64, C>,
+            store_slow::<u8, C>,
+            store_slow::<u16, C>,
+            store_slow::<u32, C>,
+            store_slow::<u64, C>,
         ],
     };
 
@@ -263,15 +256,56 @@ impl MeterSlots {
     }
 }
 
+/// The first attempts of the loads and stores, which the memory supports call directly: they do
+/// not depend on the [`ContextObject`], and only get the arguments they need, so that the compiler
+/// has the registers to spare to not have to save any for them.
+pub(super) struct FirstAttempts;
+
+impl FirstAttempts {
+    pub(super) const LOAD: [host_abi!(fn(&mut MemoryMapping, u64) -> FirstLoad); 4] = [
+        load_first_attempt::<u8>,
+        load_first_attempt::<u16>,
+        load_first_attempt::<u32>,
+        load_first_attempt::<u64>,
+    ];
+    pub(super) const STORE: [host_abi!(fn(&mut MemoryMapping, u64, u64) -> bool); 4] = [
+        store_first_attempt::<u8>,
+        store_first_attempt::<u16>,
+        store_first_attempt::<u32>,
+        store_first_attempt::<u64>,
+    ];
+}
+
+/// Returned by [`load_first_attempt`], in two registers.
+#[repr(C)]
+pub(super) struct FirstLoad {
+    value: u64,
+    /// Whether the load happened, and `value` is what it loaded.
+    loaded: bool,
+}
+
 host_abi! {
-    fn load<T: Pod + Into<u64>, C: ContextObject>(
+    fn load_first_attempt<T: Pod + Into<u64>>(memory: &mut MemoryMapping, vm_addr: u64) -> FirstLoad {
+        match memory.load_first_attempt::<T>(vm_addr) {
+            Some(value) => FirstLoad {
+                value,
+                loaded: true,
+            },
+            None => FirstLoad {
+                value: 0,
+                loaded: false,
+            },
+        }
+    }
+}
+
+host_abi! {
+    /// The load for when [`load_first_attempt`] failed.
+    fn load_slow<T: Pod + Into<u64>, C: ContextObject>(
         vm: &mut EbpfVm<C>,
         vm_addr: u64,
         meter: &mut MeterSlots,
     ) -> HostCallResult {
-        if let Some(value) = vm.memory().load_first_attempt::<T>(vm_addr) {
-            return HostCallResult::ok(value);
-        }
         // The access violation handler may consume from the budget, so the VM needs to know how
         // much of it has been used up so far.
         if !meter.hand_over_to_vm(vm) {
@@ -286,40 +320,49 @@ host_abi! {
     }
 }
 
+/// The types that the stores are done in.
+trait StoreValue: Pod {
+    /// The low bits of `value`.
+    fn truncate(value: u64) -> Self;
+}
+
+macro_rules! store_value {
+    ($($ty:ty),*) => {$(
+        impl StoreValue for $ty {
+            #[inline(always)]
+            fn truncate(value: u64) -> Self {
+                value as $ty
+            }
+        }
+    )*};
+}
+
+store_value!(u8, u16, u32, u64);
+
 host_abi! {
-    fn store<T: Pod, C: ContextObject>(
+    /// Whether the store happened.
+    fn store_first_attempt<T: StoreValue>(memory: &mut MemoryMapping, vm_addr: u64, value: u64) -> bool {
+        memory.store_first_attempt::<T>(T::truncate(value), vm_addr)
+    }
+}
+
+host_abi! {
+    /// The store for when [`store_first_attempt`] failed.
+    ///
+    /// Returns just the status, as there is no result.
+    fn store_slow<T: StoreValue, C: ContextObject>(
         vm: &mut EbpfVm<C>,
         vm_addr: u64,
         value: u64,
         meter: &mut MeterSlots,
-    ) -> HostCallResult {
-        const { assert!(cfg!(target_endian = "little")) };
-        // SAFETY:
-        //
-        // Contract from `mem::transmute_copy`: This function will unsafely assume the pointer
-        // `src` is valid for `size_of::<Dst>` bytes by transmuting `&Src` to `&Dst` and then
-        // reading the `&Dst` (except that this is done in a way that is correct even when `&Dst`
-        // has stricter alignment requirements than `&Src`).
-        //
-        // Contract from `mem::transmute_copy`: This function triggers undefined behavior if `Dst`
-        // is larger than `Src`.
-        //
-        // Evidence: `store` is only instantiated for `u8`, `u16`, `u32` and `u64` (see
-        // `MemoryFunctions::FUNCTIONS`), which are not larger than `u64`, and for which any bytes
-        // are a valid value. `&value` is valid for 8 bytes, of which the first `size_of::<T>()`
-        // are read, which on little endian are the low ones, so the value is truncated as
-        // intended.
-        let value = unsafe { std::mem::transmute_copy::<u64, T>(&value) };
-        if vm.memory().store_first_attempt::<T>(value, vm_addr) {
-            return HostCallResult::ok(0);
-        }
+    ) -> HostCallStatus {
         if !meter.hand_over_to_vm(vm) {
-            return HostCallResult::failed();
+            return HostCallStatus::Failed;
         }
         let encrypted_vm = vm.encrypted_host_address();
         vm.memory()
-            .store_second_attempt::<T, C>(value, vm_addr, encrypted_vm);
+            .store_second_attempt::<T, C>(T::truncate(value), vm_addr, encrypted_vm);
         meter.take_back_from_vm(vm);
-        HostCallResult::of_program_result(vm)
+        HostCallResult::of_program_result(vm).status
     }
 }

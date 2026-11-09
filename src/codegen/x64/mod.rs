@@ -120,6 +120,26 @@ macro_rules! x64asm {
     }};
 }
 
+/// The displacement from `rbp` of the `field` of the [`Frame`] as `BYTE` one.
+///
+/// Not `rbp => Frame[BYTE -1].field`, as dynasm computes the displacement of that as an `i8`, which
+/// cannot hold the size of the `Frame` if it is 128 bytes or more.
+macro_rules! frame {
+    ($field:ident) => {
+        $crate::codegen::x64::frame_displacement(std::mem::offset_of!(Frame, $field))
+    };
+}
+
+/// See [`frame!`].
+///
+/// # Panics
+///
+/// If the displacement does not fit in a byte, which guest code templates rely on.
+fn frame_displacement(field_offset: usize) -> i8 {
+    let displacement = field_offset.wrapping_sub(std::mem::size_of::<Frame>()) as isize;
+    i8::try_from(displacement).expect("the frame field is out of reach of a byte displacement")
+}
+
 mod entry;
 mod insn;
 mod relocation;

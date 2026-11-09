@@ -6,6 +6,7 @@ use crate::codegen::host;
 use crate::codegen::{finish_execution, initial_meter};
 use crate::ebpf;
 use crate::elf::Executable;
+use crate::memory_region::MemoryMapping;
 use crate::program::JitProgram;
 use crate::vm::{ContextObject, EbpfVm};
 use dynasmrt::{DynasmApi, DynasmLabelApi};
@@ -62,6 +63,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
     };
     let mut frame = Frame {
         vm: std::ptr::from_mut(vm).cast(),
+        memory: vm.memory_mapping.as_ptr(),
         exit: std::ptr::null(),
         next_insn: bpf
             .as_ptr()
@@ -160,11 +162,15 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
 ///
 /// [`SupportingCode::entry_point`] copies it right below its frame pointer.
 ///
-/// These fields can be referred at any time in guest code with `rbp => Frame[BYTE -1].field`.
+/// These fields can be referred at any time in guest code with `[BYTE frame!(field) + rbp]`.
 #[repr(C, align(16))]
 pub(super) struct Frame {
     /// The [`EbpfVm`].
     pub(super) vm: *mut u8,
+    /// [`EbpfVm::memory_mapping`], which is set once when the VM is created, for the memory
+    /// helpers to pass to the host functions directly, rather than having those load it from the
+    /// [`EbpfVm`] first.
+    pub(super) memory: *mut MemoryMapping,
     /// Where `terminate` jumps to. Set up by [`SupportingCode::entry_point`].
     pub(super) exit: *const u8,
     /// The address of the instruction following the target of the call (or the call just executed)
@@ -207,15 +213,15 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
     x64asm!(out
         ; push rbp
         ; mov rbp, rsp
-        ; sub rsp, BYTE i8::try_from(frame_size).unwrap()
+        ; sub rsp, i32::try_from(frame_size).unwrap()
         ; push rcx
-        ; lea rdi, rbp => Frame[BYTE -1]
+        ; lea rdi, rbp => Frame[-1]
         ; mov ecx, (frame_size / 8) as i32
         ; rep movsq // SYSV ABI: The direction flag is clear on function entry.
         // `exit` jumps to `after_dispatch` from whatever depth of internal calls it's at.
         ; lea rdi, [ => after_dispatch ]
-        ; mov rbp => Frame[BYTE -1].exit, rdi
-        ; mov rcx, rbp => Frame[BYTE -1].vm
+        ; mov [BYTE frame!(exit) + rbp], rdi
+        ; mov rcx, [BYTE frame!(vm) + rbp]
         ;; for reg in Reg::ALL { load_bpf_register(out, reg) }
         // Faster to pop+call than call a stack slot.
         ; pop rcx
