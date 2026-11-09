@@ -123,7 +123,8 @@ macro_rules! x64asm {
 /// The displacement from `rbp` of the `field` of the [`Frame`] as `BYTE` one.
 ///
 /// Not `rbp => Frame[BYTE -1].field`, as dynasm computes the displacement of that as an `i8`, which
-/// cannot hold the size of the `Frame` if it is 128 bytes or more.
+/// cannot hold the size of the `Frame` if it is 128 bytes or more. The fields beyond the reach of a
+/// byte displacement have to be accessed as `rbp => Frame[-1].field` (see [`Frame`].)
 macro_rules! frame {
     ($field:ident) => {
         $crate::codegen::x64::frame_displacement(std::mem::offset_of!(Frame, $field))
@@ -140,6 +141,12 @@ fn frame_displacement(field_offset: usize) -> i8 {
     i8::try_from(displacement).expect("the frame field is out of reach of a byte displacement")
 }
 
+/// The displacement from `rbp` of [`Frame::operands`] `index`, see [`frame!`].
+fn frame_operand(index: usize) -> i8 {
+    let offset = std::mem::offset_of!(Frame, operands);
+    frame_displacement(offset.checked_add(index.checked_mul(8).unwrap()).unwrap())
+}
+
 mod entry;
 mod insn;
 mod relocation;
@@ -154,7 +161,7 @@ pub(super) use insn::{
 pub(super) use relocation::{
     TemplateRelocation, TemplateRelocationKind, MAX_JIT_TEMPLATE_SIZE, MAX_RELOCATIONS,
 };
-use supporting_code::SupportingCode;
+use supporting_code::{SupportEntry, SupportingCode};
 
 /// Declare a function or a function pointer type with the ABI of the host functions that the
 /// generated code calls.

@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// How the callee of [`SupportingCode::internal_call`] is given in `rax`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Callee {
     /// Absolute address, not yet known to be within the text section.
@@ -11,7 +12,7 @@ enum Callee {
 }
 
 impl SupportingCode {
-    /// Call the BPF function given in `rax`.
+    /// Call the BPF function given in `rax`, and return from the support.
     ///
     /// The meter must have been validated already.
     fn internal_call(out: &mut Asm, callee: Callee) {
@@ -92,8 +93,8 @@ impl SupportingCode {
         );
     }
 
-    pub(super) fn call_imm(out: &mut Asm, base: u32) -> u32 {
-        let start = address(out, base, true);
+    pub(super) fn call_imm(out: &mut Asm) -> usize {
+        let start = entry(out);
         let invalid = out.new_dynamic_label();
         validate_meter(out);
         x64asm!(out
@@ -110,52 +111,60 @@ impl SupportingCode {
         start
     }
 
-    pub(super) fn callx(out: &mut Asm, base: u32) -> (u32, [u32; Reg::COUNT]) {
-        const STUB_SIZE: usize = 8;
-        let common = out.new_dynamic_label();
-        let stubs = address(out, base, true);
-        let mut callx = [0; Reg::COUNT];
-        for reg in Reg::ALL {
-            callx[usize::from(reg.0)] = address(out, base, false);
-            let stub_start = out.offset().0;
-            x64asm!(out
-                ; mov rax, Rq(reg)
-                ; jmp =>common
-                ; .align STUB_SIZE
-            );
-            assert_eq!(out.offset().0.checked_sub(stub_start).unwrap(), STUB_SIZE);
-        }
+    /// Returns the offsets of [`SupportEntry::V0V1Callx`] and [`SupportEntry::Callx`].
+    pub(super) fn callx(out: &mut Asm) -> (usize, usize) {
+        let callx = entry(out);
         x64asm!(out
-            ; =>common
+            ; mov rax, [BYTE frame_operand(0) + rbp]
             ;; validate_meter(out)
-            ; sub rax, [BYTE frame!(text_section_host_to_vm) + rbp]
+            ; sub rax, rbp => Frame[-1].text_section_host_to_vm
             ;; Self::internal_call(out, Callee::AbsoluteAddress)
         );
 
         // v0 and v1 store the register in the immediate field.
         // We have to do a table dispatch based on the register number.
-        let v0v1_callx = address(out, base, true);
-        let invalid = out.new_dynamic_label();
-        let stubs = i32::try_from(stubs as usize).expect("supports in the first 2 GiB");
+        const STUB_SIZE: usize = 8;
+        let v0v1_callx = entry(out);
+        let [invalid, stubs, common] = [(); 3].map(|()| out.new_dynamic_label());
         let last_register = (GPREG_MAP.len() as i32).checked_sub(1).unwrap();
         x64asm!(out
             ; mov eax, [RTEMP - 4]
             ; cmp eax, last_register
             ; ja =>invalid
-            // Scale part of SIB has to be a literal. Change both lines at the same time.
-            ;; const { assert!(STUB_SIZE == 8) }
-            ; lea rax, [ DWORD stubs + rax * 8 ]
+            ; push RTEMP
+            ; lea RTEMP, [=>stubs]
+            ; lea rax, [RTEMP + rax * 8]
+            ; pop RTEMP
             ; jmp rax
 
             ; =>invalid
             ;; validate_meter(out)
             ;; terminate(out, SIG_INVALID_INSN)
+
+            ; =>common
+            ;; validate_meter(out)
+            ; sub rax, rbp => Frame[-1].text_section_host_to_vm
+            ;; Self::internal_call(out, Callee::AbsoluteAddress)
+
+            ; .align 8
+            ; =>stubs
         );
+        for reg in Reg::ALL {
+            let stub_start = out.offset().0;
+            x64asm!(out
+                ; mov rax, Rq(reg)
+                ; jmp =>common
+                ; .align 8
+            );
+            assert_eq!(out.offset().0.checked_sub(stub_start).unwrap(), STUB_SIZE);
+        }
         (v0v1_callx, callx)
     }
+}
 
-    pub(super) fn v0v1v2_call_imm(out: &mut Asm, base: u32) -> u32 {
-        let start = address(out, base, true);
+impl SupportingCode {
+    pub(super) fn v0v1v2_call_imm(out: &mut Asm) -> usize {
+        let start = entry(out);
         let [not_internal, failed] = [(); 2].map(|()| out.new_dynamic_label());
         x64asm!(out
             ;; validate_meter(out)
@@ -166,7 +175,7 @@ impl SupportingCode {
             ;; const { assert!(RMETER == RDX) }
             ; sub RMETER, RTEMP
             ; shr RMETER, 3
-            ; mov rcx, [BYTE frame!(function_registry) + rbp]
+            ; mov rcx, rbp => Frame[-1].function_registry
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; mov rax, [BYTE frame!(call_dispatcher) + rbp]
             ; call rax
@@ -192,8 +201,8 @@ impl SupportingCode {
         start
     }
 
-    pub(super) fn syscall(out: &mut Asm, base: u32) -> u32 {
-        let start = address(out, base, true);
+    pub(super) fn syscall(out: &mut Asm) -> usize {
+        let start = entry(out);
         let failed = out.new_dynamic_label();
         validate_meter(out);
         spill_for_sysv64_call(out);

@@ -230,6 +230,9 @@ pub(super) struct MeterSlots {
 }
 
 impl MeterSlots {
+    /// The offset of the spilled address of the next instruction.
+    pub(super) const NEXT_INSN_OFFSET: usize = std::mem::offset_of!(Self, next_insn);
+
     /// Tell the VM how much of the budget has been used up so far, the way the interpreter would
     /// have at the start of the instruction before `next_insn`.
     ///
