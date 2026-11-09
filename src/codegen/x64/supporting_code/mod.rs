@@ -229,7 +229,6 @@ fn is_clobbered_by_sysv64(reg: Reg) -> bool {
 ///
 /// Stack pointer must be exactly as it was left by a preceding `push_for_sysv64_call`.
 /// This function can only operate on registers that are clobbered by sysv64 ABI.
-#[expect(dead_code, reason = "used by the memory helpers in a follow-up change")]
 fn reload_pushed_for_sysv64_call(out: &mut Asm, to: u8, reg: Reg) {
     assert!(is_clobbered_by_sysv64(reg));
     let pushed_after = Reg::ALL
