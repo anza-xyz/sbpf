@@ -2,7 +2,7 @@
 
 use super::{Generator, LabelRelocs, PatchFields, TemplateOpcode};
 use crate::codegen::arch::{self, SupportEntry, SupportingCode, TemplateRelocationKind};
-use crate::memory_management::{Mapping, ReadExecute};
+use crate::memory_management::{Mapping, ReadExecute, HUGE_PAGE_SIZE};
 use crate::program::SBPFVersion;
 use dynasmrt::relocations::{Relocation, RelocationKind};
 use dynasmrt::DynamicLabel;
@@ -64,12 +64,10 @@ impl InterpreterGenerator {
 
     fn new(version: SBPFVersion, mut buffer: Mapping) -> Self {
         let supports = SupportingCode::get();
-        assert_eq!(
-            buffer.len(),
-            Self::SUPPORTS.checked_add(supports.code.len()).unwrap()
-        );
+        let supports_end = Self::SUPPORTS.checked_add(supports.code.len()).unwrap();
+        assert!(buffer.len() >= supports_end);
         const { assert!(Self::SUPPORTS.is_multiple_of(arch::SUPPORTS_ALIGNMENT)) };
-        buffer[Self::SUPPORTS..].copy_from_slice(&supports.code);
+        buffer[Self::SUPPORTS..supports_end].copy_from_slice(&supports.code);
         Self {
             version,
             buffer,
@@ -210,6 +208,8 @@ fn generate_interpreter(version: SBPFVersion) -> Interpreter {
     let len = InterpreterGenerator::SUPPORTS
         .checked_add(SupportingCode::get().code.len())
         .unwrap();
+    // Whole huge pages, so that the supporting code after the steps is in one too.
+    let len = len.next_multiple_of(HUGE_PAGE_SIZE);
     let mut buffer = arch::map_interpreter(len);
     // The space after the code of a step traps if it is ever executed.
     buffer.fill(arch::TRAP_FILL);
@@ -235,7 +235,10 @@ fn generate_interpreter(version: SBPFVersion) -> Interpreter {
         generator.relocs.resolve(step, step_start);
     }
 
-    Interpreter {
+    let interpreter = Interpreter {
         steps: generator.buffer.protect(),
-    }
+    };
+    // The steps of a program are spread over the whole table, too many 4 KiB pages for the TLB.
+    interpreter.steps.collapse_huge_pages();
+    interpreter
 }
