@@ -718,10 +718,12 @@ pub(in crate::codegen) fn interpreter_dispatch(out: &mut InterpreterGenerator) {
     if rest != 0 {
         x64asm!(out; add RINSN, BYTE rest);
     }
-    // Unlike the JIT, the interpreter checks the meter after every instruction. This has little
-    // impact on the throughput. Overrun has to be checked here as there is no code after the last
-    // instruction to catch it. Both checks branch to a jump to the island after the dispatch, which
-    // is shorter than two branches to the island.
+    // Unlike the JIT, the interpreter checks the meter after every instruction. Control flow alone
+    // does not bound how far straight-line code runs past the budget, and steps are shared by all
+    // instructions with the same opcode, so the interpreter cannot place `MeterCheckpoint`s the way
+    // the JIT does. This has little impact on the throughput. Overrun has to be checked here as
+    // there is no code after the last instruction to catch it. Both checks branch to a jump to the
+    // island after the dispatch, which is shorter than two branches to the island.
     let exit = out.new_dynamic_label();
     x64asm!(out
         ; cmp RINSN, RMETER
@@ -729,7 +731,12 @@ pub(in crate::codegen) fn interpreter_dispatch(out: &mut InterpreterGenerator) {
         ; cmp RINSN, [BYTE frame!(text_section_limit) + rbp]
         ; jae BYTE =>exit
         ; movzx WTEMP, WORD [RINSN]
-        ; shl WTEMP, InterpreterGenerator::STEP_SIZE_LOG2 as i8
+        // See `InterpreterGenerator::step_offset`. Rather than shifting the slot to the left by the step
+        // size after the shift to the right, clear the bits below it: Intel cores run the shifts on
+        // the same two ports as the branches.
+        ; imul WTEMP, WTEMP, InterpreterGenerator::step_key() as i32
+        ; shr WTEMP, InterpreterGenerator::STEP_OFFSET_SHIFT
+        ; and WTEMP, BYTE InterpreterGenerator::STEP_OFFSET_MASK
         ; lea RTEMP, [ DWORD base_addr + RTEMP ]
         ; add RINSN, BYTE ebpf::INSN_SIZE as i8
         ; jmp RTEMP
