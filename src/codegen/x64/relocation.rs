@@ -51,7 +51,7 @@ impl TemplateRelocationKind {
             _ => match IslandEntry::of_global(name) {
                 Some(IslandEntry::SigInvalidInsn) => Self::SigInvalidInsn,
                 Some(IslandEntry::SigMeterExceeded) => Self::SigMeterExceeded,
-                Some(IslandEntry::InvalidCallTarget) | None => {
+                Some(IslandEntry::InvalidCallTarget | IslandEntry::SigExceededOrOverrun) | None => {
                     panic!("global reference to an unknown symbol {}", name)
                 }
             },
