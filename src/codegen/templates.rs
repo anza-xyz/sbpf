@@ -5,7 +5,6 @@ use super::generate::TemplateOpcode;
 use crate::ebpf;
 use crate::elf::Executable;
 use crate::error::EbpfError;
-use crate::memory_management::Mapping;
 use crate::program::{JitProgram, UnsealedJitProgram};
 use crate::vm::ContextObject;
 use rand::rngs::SmallRng;
@@ -257,10 +256,7 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
         // Templates are always written out in large chunks to employ SIMD and avoid memcpy calls.
         // This necessitates some additional padding so we don't stomp other allocations.
         let code_capacity = output_len.wrapping_add(SIZE);
-        let len = UnsealedJitProgram::mapping_len(pc_sec.len(), code_capacity);
-        let mapping = Mapping::pooled(len);
-        // The pc section is written in whole below, so the recycled memory need not be zeroed.
-        let mut program = UnsealedJitProgram::in_mapping(mapping, pc_sec.len(), code_capacity);
+        let mut program = UnsealedJitProgram::pooled_uninit(pc_sec.len(), code_capacity);
 
         let text = program.text_section_mut();
         let [invalid_call_target, sig_invalid_insn, sig_meter_exceeded] = self.shared_offsets();

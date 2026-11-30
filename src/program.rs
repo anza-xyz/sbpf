@@ -303,8 +303,7 @@ impl UnsealedJitProgram {
     /// Allocate a program with `pc` zeroed entries in the pc section and room for `code_capacity`
     /// bytes of machine code, in pooled pages.
     pub fn new(pc: usize, code_capacity: usize) -> Self {
-        let mapping = Mapping::pooled(Self::mapping_len(pc, code_capacity));
-        let mut program = Self::in_mapping(mapping, pc, code_capacity);
+        let mut program = Self::pooled_uninit(pc, code_capacity);
         // The pc section relies on zero-initialization to distinguish unfilled forward-jump
         // targets from filled backward-jump targets in the old JIT. The pool may hand back
         // recycled memory. Zero just the pc section here.
@@ -312,21 +311,16 @@ impl UnsealedJitProgram {
         program
     }
 
-    /// The length of the mapping of a program with `pc` entries in the pc section and room for
-    /// `code_capacity` bytes of machine code.
-    pub(crate) fn mapping_len(pc: usize, code_capacity: usize) -> usize {
-        let (_, pc_size, text_capacity) = Self::layout(pc, code_capacity);
-        pc_size.saturating_add(text_capacity)
-    }
-
-    /// A program inside a preallocated `Mapping`.
+    /// Allocate a program with `pc` entries in the pc section and room for `code_capacity` bytes
+    /// of machine code, in pooled pages.
     ///
-    /// Size of the mapping should be at least what [`Self::mapping_len`] would return.
-    pub(crate) fn in_mapping(mapping: Mapping, pc: usize, code_capacity: usize) -> Self {
+    /// The pool may hand back recycled (i.e. uninit) memory.
+    pub(crate) fn pooled_uninit(pc: usize, code_capacity: usize) -> Self {
         let (pc_len, pc_size, text_capacity) = Self::layout(pc, code_capacity);
-        let text = pc_size..pc_size.saturating_add(text_capacity);
-        let Ok([pc_section, text_section]) = mapping.split([0..pc_len, text]) else {
-            panic!("the mapping of a program is shorter than its `mapping_len`");
+        let text_end = pc_size.saturating_add(text_capacity);
+        let mapping = Mapping::pooled(text_end);
+        let Ok([pc_section, text_section]) = mapping.split([0..pc_len, pc_size..text_end]) else {
+            unreachable!("mapping split failed for some reason");
         };
         Self {
             pc_section,
