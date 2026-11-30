@@ -334,6 +334,15 @@ impl MemoryRegion {
         }
 
         let begin_offset = vm_addr.saturating_sub(self.vm_addr);
+        // On 64-bit hosts, the byte bound also proves that adding one cannot overflow.
+        if cfg!(target_pointer_width = "64") && len == 1 {
+            return if begin_offset < self.host.len() as u64 {
+                self.host
+                    .get(begin_offset as usize..begin_offset.saturating_add(1) as usize)
+            } else {
+                None
+            };
+        }
         if let Some(end_offset) = begin_offset.checked_add(len) {
             return self.host.get(begin_offset as usize..end_offset as usize);
         }
@@ -1187,6 +1196,37 @@ mod test {
                 "AccessViolation"
             );
         }
+    }
+
+    #[test]
+    fn test_region_byte_bounds() {
+        let mem = [0u8; 8];
+        let region = MemoryRegion::new(&raw const mem[..], 0);
+        assert_eq!(
+            region.vm_to_host_buffer(0, 1),
+            Some(HostBuffer::Immutable(&raw const mem[..1]))
+        );
+        assert_eq!(
+            region.vm_to_host_buffer(7, 1),
+            Some(HostBuffer::Immutable(&raw const mem[7..]))
+        );
+        assert_eq!(region.vm_to_host_buffer(8, 1), None);
+        assert!(region.vm_to_host_buffer(8, 0).unwrap().is_empty());
+        assert_eq!(region.vm_to_host_buffer(7, 2), None);
+        assert_eq!(region.vm_to_host_buffer(u64::MAX, 1), None);
+        assert_eq!(region.vm_to_host_buffer(u64::MAX - 1, 1), None);
+        assert_eq!(region.vm_to_host_buffer(1, u64::MAX), None);
+
+        let empty = MemoryRegion::new_empty(0);
+        assert_eq!(empty.vm_to_host_buffer(0, 1), None);
+        assert!(empty.vm_to_host_buffer(0, 0).unwrap().is_empty());
+
+        let region = MemoryRegion::new(&raw const mem[..], u64::MAX - 7);
+        assert_eq!(
+            region.vm_to_host_buffer(u64::MAX, 1),
+            Some(HostBuffer::Immutable(&raw const mem[7..]))
+        );
+        assert_eq!(region.vm_to_host_buffer(u64::MAX - 8, 1), None);
     }
 
     #[test]
