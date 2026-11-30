@@ -4945,3 +4945,26 @@ fn test_access_violation_handler_consumes_instruction_meter() {
         },
     );
 }
+
+#[test]
+fn test_err_callx_oob_and_call_depth_exceeded() {
+    for &sbpf_version in SBPFVersion::ALL {
+        let config = Config {
+            enabled_sbpf_versions: sbpf_version..=sbpf_version,
+            max_call_depth: 1,
+            ..Config::default()
+        };
+        test_interpreter_and_jit_asm!(
+            "
+            mov64 r8, 0x1
+            lsh64 r8, 0x20
+            sub64 r8, 0x1
+            callx r8
+            exit",
+            config,
+            NO_INPUT,
+            TestContextObject::new(4),
+            ProgramResult::Err(EbpfError::CallDepthExceeded),
+        );
+    }
+}

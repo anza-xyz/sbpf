@@ -17,6 +17,11 @@ impl SupportingCode {
     fn internal_call(out: &mut Asm, callee: Callee) {
         let [outside, too_deep, interpreted, resolved] = [(); 4].map(|()| out.new_dynamic_label());
         let insn_mask = (ebpf::INSN_SIZE as i8).checked_neg().unwrap();
+        x64asm!(out
+            ; sub QWORD rbp => Frame[BYTE -1].calls_remaining, 1
+            // `jbe` rather than `jz`, to also catch `calls_remaining` having been 0.
+            ; jbe =>too_deep
+        );
         if callee == Callee::AbsoluteAddress {
             x64asm!(out
                 ; sub rax, rbp => Frame[BYTE -1].text_section
@@ -26,10 +31,6 @@ impl SupportingCode {
             );
         }
         x64asm!(out
-            ; sub QWORD rbp => Frame[BYTE -1].calls_remaining, 1
-            // `jbe` rather than `jz`, to also catch `calls_remaining` having been 0.
-            ; jbe =>too_deep
-
             // For converting the meter back once the callee returns.
             ; push RTEMP
             ; mov RTEMP, rax
