@@ -4716,7 +4716,6 @@ fn test_jmp32_sbpfv0() {
 
 #[test]
 fn test_lddw_exceeding_budget() {
-    use solana_sbpf::vm::{CallFrame, ExecutionMode};
     // `lddw` counts as one instruction over two slots, which the meter must not count until the
     // instruction is within the budget: the pc of `ExceededMaxInstructions` is that of the first
     // instruction past it.
@@ -4725,68 +4724,61 @@ fn test_lddw_exceeding_budget() {
             enabled_sbpf_versions: sbpf_version..=sbpf_version,
             ..Config::default()
         };
-        for source in [
-            r#"
-            lddw r0, 1
-            exit
-            "#,
-            r#"
-            mov r0, 0
-            mov r1, 0
-            lddw r2, 1
-            exit
-            "#,
-            r#"
-            mov r0, 0
-            lddw r1, 1
-            lddw r2, 2
-            exit
-            "#,
+        for (source, instruction_count, result) in [
+            (
+                r#"
+                lddw r0, 1
+                exit
+                "#,
+                2,
+                1,
+            ),
+            (
+                r#"
+                mov r0, 0
+                mov r1, 0
+                lddw r2, 1
+                exit
+                "#,
+                4,
+                0,
+            ),
+            (
+                r#"
+                mov r0, 0
+                lddw r1, 1
+                lddw r2, 2
+                exit
+                "#,
+                4,
+                0,
+            ),
         ] {
             let executable = assemble::<TestContextObject>(
                 source,
                 Arc::new(BuiltinProgram::new_loader(config.clone())),
             )
             .unwrap();
-            executable.verify::<RequisiteVerifier>().unwrap();
-            executable.parrot_compile().unwrap();
-            for budget in 0..5 {
-                let mut results = Vec::new();
-                for (name, mode) in [
-                    ("interpreter", ExecutionMode::Interpreted),
-                    ("parrot jit", ExecutionMode::Jit),
-                    ("parrot interpreter", ExecutionMode::ParrotInterpreted),
-                ] {
-                    let mut context_object = TestContextObject::new(budget);
-                    create_vm!(
-                        vm,
-                        &executable,
-                        &mut context_object,
-                        stack,
-                        heap,
-                        vec![],
-                        None
-                    );
-                    let mut mode = mode;
-                    let mut call_frames =
-                        vec![CallFrame::default(); Config::default().max_call_depth];
-                    let (count, result) =
-                        vm.execute_program(&executable, &mut mode, &mut call_frames);
-                    results.push((count, format!("{result:?}"), vm.registers[11]));
-                    assert_eq!(
-                        results[0],
-                        results[results.len() - 1],
-                        "{name}, {sbpf_version:?}, budget {budget}:{source}"
-                    );
-                }
+            for budget in 0..instruction_count {
+                test_interpreter_and_jit!(
+                    executable,
+                    NO_INPUT,
+                    TestContextObject::new(budget),
+                    ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+                );
             }
+            test_interpreter_and_jit!(
+                executable,
+                NO_INPUT,
+                TestContextObject::new(instruction_count),
+                ProgramResult::Ok(result),
+            );
         }
     }
 }
 
 #[test]
 fn test_entrypoint_in_lddw() {
-    use solana_sbpf::vm::{CallFrame, ExecutionMode};
     // Nothing stops an entrypoint from pointing at the second half of an `lddw`, which the JITs
     // treat as an invalid jump target. Execution has to fail there as in the interpreter.
     let config = Config {
@@ -4811,30 +4803,12 @@ fn test_entrypoint_in_lddw() {
     )
     .unwrap();
     assert_eq!(executable.get_entrypoint_instruction_offset(), 1);
-    executable.verify::<RequisiteVerifier>().unwrap();
-    executable.parrot_compile().unwrap();
-    let mut results = Vec::new();
-    for (name, mode) in [
-        ("interpreter", ExecutionMode::Interpreted),
-        ("parrot interpreter", ExecutionMode::ParrotInterpreted),
-        ("parrot jit", ExecutionMode::Jit),
-    ] {
-        let mut context_object = TestContextObject::new(10);
-        create_vm!(
-            vm,
-            &executable,
-            &mut context_object,
-            stack,
-            heap,
-            vec![],
-            None
-        );
-        let mut mode = mode;
-        let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
-        let (count, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
-        results.push((count, format!("{result:?}"), vm.registers[11]));
-        assert_eq!(results[0], results[results.len() - 1], "{name}");
-    }
+    test_interpreter_and_jit!(
+        executable,
+        NO_INPUT,
+        TestContextObject::new(1),
+        ProgramResult::Err(EbpfError::UnsupportedInstruction),
+    );
 }
 
 #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
