@@ -61,10 +61,18 @@ impl SupportingCode {
             ; push R7
             ; push R8
             ; push R9
+            // Depending on sBPF version, `r10` can be managed by the runtime or by the guest code.
+            // This code currently handles both variants at the same time, but could be split out
+            // into separate implementations as a minor optimization.
+            //
+            // The extra push keeps the stack aligned for the call.
+            ; push R10
+            ; push R10
             ; add R10, rbp => Frame[BYTE -1].stack_frame_bump
             ;; debug_assert_bpf_call_stack_alignment(out)
             ; call RTEMP
-            ; sub R10, rbp => Frame[BYTE -1].stack_frame_bump
+            ; pop R10
+            ; pop R10
             ; pop R9
             ; pop R8
             ; pop R7
@@ -124,9 +132,9 @@ impl SupportingCode {
             ;; Self::internal_call(out, Callee::AbsoluteAddress)
         );
 
-        // v0 stores the register in the immediate field.
+        // v0 and v1 store the register in the immediate field.
         // We have to do a table dispatch based on the register number.
-        let v0_callx = address(out, base, true);
+        let v0v1_callx = address(out, base, true);
         let invalid = out.new_dynamic_label();
         let stubs = i32::try_from(stubs as usize).expect("supports in the first 2 GiB");
         let last_register = (GPREG_MAP.len() as i32).checked_sub(1).unwrap();
@@ -143,10 +151,10 @@ impl SupportingCode {
             ;; validate_meter(out)
             ;; terminate(out, SIG_INVALID_INSN)
         );
-        (v0_callx, callx)
+        (v0v1_callx, callx)
     }
 
-    pub(super) fn v0_call_imm(out: &mut Asm, base: u32) -> u32 {
+    pub(super) fn v0v1v2_call_imm(out: &mut Asm, base: u32) -> u32 {
         let start = address(out, base, true);
         let [not_internal, failed] = [(); 2].map(|()| out.new_dynamic_label());
         x64asm!(out
