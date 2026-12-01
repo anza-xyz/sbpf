@@ -301,27 +301,40 @@ pub struct UnsealedJitProgram {
 
 impl UnsealedJitProgram {
     /// Allocate a program with `pc` zeroed entries in the pc section and room for `code_capacity`
-    /// bytes of machine code.
+    /// bytes of machine code, in pooled pages.
     pub fn new(pc: usize, code_capacity: usize) -> Self {
-        let page_size = get_system_page_size();
-        let pc_len = pc.saturating_mul(std::mem::size_of::<u32>());
-        let pc_size = round_to_page_size(pc_len, page_size);
-        let text_capacity = round_to_page_size(code_capacity, page_size);
-        let mapping = Mapping::pooled(pc_size.saturating_add(text_capacity));
-        let Ok([pc_section, text_section]) =
-            mapping.split([0..pc_len, pc_size..pc_size.saturating_add(text_capacity)])
-        else {
-            unreachable!("mapping split failed for some reason");
-        };
-        let mut program = Self {
-            pc_section,
-            text_section,
-        };
+        let mut program = Self::pooled_uninit(pc, code_capacity);
         // The pc section relies on zero-initialization to distinguish unfilled forward-jump
         // targets from filled backward-jump targets in the old JIT. The pool may hand back
         // recycled memory. Zero just the pc section here.
         program.pc_section.fill(0);
         program
+    }
+
+    /// Allocate a program with `pc` entries in the pc section and room for `code_capacity` bytes
+    /// of machine code, in pooled pages.
+    ///
+    /// The pool may hand back recycled (i.e. uninit) memory.
+    pub(crate) fn pooled_uninit(pc: usize, code_capacity: usize) -> Self {
+        let (pc_len, pc_size, text_capacity) = Self::layout(pc, code_capacity);
+        let text_end = pc_size.saturating_add(text_capacity);
+        let mapping = Mapping::pooled(text_end);
+        let Ok([pc_section, text_section]) = mapping.split([0..pc_len, pc_size..text_end]) else {
+            unreachable!("mapping split failed for some reason");
+        };
+        Self {
+            pc_section,
+            text_section,
+        }
+    }
+
+    /// The length of the pc section, and the page-rounded lengths of both pc and text sections.
+    fn layout(pc: usize, code_capacity: usize) -> (usize, usize, usize) {
+        let page_size = get_system_page_size();
+        let pc_len = pc.saturating_mul(std::mem::size_of::<u32>());
+        let pc_size = round_to_page_size(pc_len, page_size);
+        let text_capacity = round_to_page_size(code_capacity, page_size);
+        (pc_len, pc_size, text_capacity)
     }
 
     /// Offset in `text_section` for each BPF instruction.
@@ -378,6 +391,8 @@ impl UnsealedJitProgram {
         Ok(JitProgram {
             pc_section: pc_section.protect(),
             text_section: text_section.protect(),
+            parrot: false,
+            random_key: 0,
         })
     }
 }
@@ -390,6 +405,14 @@ pub struct JitProgram {
     pc_section: Mapping<Read>,
     /// The executable machine code.
     text_section: Mapping<ReadExecute>,
+    /// Whether the code was produced by parrot.
+    #[cfg_attr(not(target_arch = "x86_64"), expect(dead_code))]
+    pub(crate) parrot: bool,
+    /// For the code produced by parrot, a random bias of the instruction pointer register.
+    ///
+    /// Keeps the offsets embedded in the machine code unpredictable.
+    #[cfg_attr(not(target_arch = "x86_64"), expect(dead_code))]
+    pub(crate) random_key: u32,
 }
 
 impl JitProgram {
