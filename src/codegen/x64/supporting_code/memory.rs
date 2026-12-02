@@ -108,6 +108,9 @@ impl MemoryHelpers {
     ) -> u32 {
         let start = address(out, base, true);
         let offset = i8::try_from(size.store_offset()).unwrap();
+        // `store` checks the budget only before invoking the access violation handler, but a store
+        // past the budget must not reach memory on the fast path either.
+        validate_meter(out);
         push_for_sysv64_call(out);
         // SUBTLE: `rsi` may be `src`, but is also the argument we pass to the sysv64 function.
         match src {
