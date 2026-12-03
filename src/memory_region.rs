@@ -9,6 +9,7 @@ use crate::{
 };
 use std::fmt::Formatter;
 use std::{array, cell::UnsafeCell, fmt, mem, ops::Range, ptr};
+use std::{cell::Cell, convert::TryFrom};
 
 /// Callback executed before generate_access_violation()
 pub type AccessViolationHandler =
@@ -202,6 +203,14 @@ impl HostBuffer {
         }
     }
 
+    fn with_len(self, len: usize) -> Self {
+        use HostBuffer::{Immutable, Mutable};
+        match self {
+            Immutable(p) => Immutable(ptr::slice_from_raw_parts(p.cast(), len)),
+            Mutable(p) => Mutable(ptr::slice_from_raw_parts_mut(p.cast(), len)),
+        }
+    }
+
     /// Pointer to a slice of the host memory.
     #[inline(always)]
     pub fn ptr(self) -> *const [u8] {
@@ -230,10 +239,27 @@ unsafe impl HostMemoryObject for HostBuffer {
     }
 }
 
+const COMMIT_STEP: u64 = 4096;
+const MAX_GROWABLE_REGIONS: usize = 2;
+
+#[derive(Default)]
+struct PendingCommit {
+    region_index: Option<u32>,
+    len: Cell<u32>,
+}
+
+impl PendingCommit {
+    fn raise(&self, len: u32) {
+        self.len.set(self.len.get().max(len));
+    }
+}
+
 /// Memory region for bounds checking and address translation
 #[derive(Eq, PartialEq, Clone)]
 pub struct MemoryRegion {
     host: HostBuffer,
+    /// Length of the whole buffer for a growable region, otherwise 0.
+    capacity: u32,
     /// start virtual address
     vm_addr: u64,
     /// User defined payload for the [AccessViolationHandler]
@@ -247,6 +273,7 @@ impl MemoryRegion {
     fn new_internal(host: HostBuffer, vm_addr: u64) -> Self {
         MemoryRegion {
             host,
+            capacity: 0,
             vm_addr,
             access_violation_handler_payload: None,
         }
@@ -267,6 +294,17 @@ impl MemoryRegion {
         Self::new_internal(host.host(), vm_addr)
     }
 
+    /// Like [`Self::new`], but tracks the prefix of `host` accessed through the mapping, see
+    /// [`MemoryMapping::committed_len`]. A mapping holds at most two such regions.
+    pub fn new_growable<HO: HostMemoryObject>(host: HO, vm_addr: u64) -> Self {
+        let host = host.host();
+        MemoryRegion {
+            host: host.with_len(0),
+            capacity: u32::try_from(host.len()).unwrap(),
+            ..Self::new_internal(host, vm_addr)
+        }
+    }
+
     /// Redirect this memory region to a different location in host memory.
     ///
     /// Depending on whether `HO` is mutable, the writability of the region is adjusted as well.
@@ -278,24 +316,12 @@ impl MemoryRegion {
     /// [`MemoryMapping::replace_region`].
     pub unsafe fn redirect<HO: HostMemoryObject>(&mut self, host: HO) {
         self.host = host.host();
+        self.capacity = 0;
     }
 
     /// Ensure that this memory region is immutable.
     pub fn make_immutable(&mut self) {
-        unsafe {
-            // SAFETY:
-            // Contract from `MemoryRegion::redirect`: memory region must be live for
-            // the duration of the mapping.
-            //
-            // Evidence: Since we aren't changing where the host buffer is pointing at,
-            // the condition must already have been satisfied at the time this function was called
-            // and thus remains satisfied.
-            //
-            // Contract from `MemoryRegion::redirect`: For `MemoryRegions` marked writable...
-            //
-            // Evidence: Memory region is no longer writable.
-            self.redirect(self.host_buffer().immutable());
-        }
+        self.host = self.host.immutable();
     }
 
     /// Returns the vm address space covered by this MemoryRegion
@@ -303,21 +329,29 @@ impl MemoryRegion {
         self.vm_addr..self.vm_addr.saturating_add(self.len() as u64)
     }
 
+    fn committed_vm_addr_range(&self) -> Range<u64> {
+        self.vm_addr..self.vm_addr.saturating_add(self.host.len() as u64)
+    }
+
+    fn is_growable(&self) -> bool {
+        self.capacity != 0
+    }
+
     /// Return the raw slice to the host memory that this memory region points at.
     ///
     /// This can be used to construct a new memory region.
     pub fn host_buffer(&self) -> HostBuffer {
-        self.host
+        self.host.with_len(self.len())
     }
 
     /// Length of this memory region in bytes.
     pub fn len(&self) -> usize {
-        self.host.len()
+        self.host.len().max(self.capacity as usize)
     }
 
     /// Is the length of this memory region 0 bytes?
     pub fn is_empty(&self) -> bool {
-        self.host.is_empty()
+        self.len() == 0
     }
 
     /// Convert a virtual machine address into a host slice.
@@ -347,6 +381,11 @@ impl MemoryRegion {
             return self.host.get(begin_offset as usize..end_offset as usize);
         }
         None
+    }
+
+    fn raise_committed_len(&mut self, committed_len: usize) {
+        let committed_len = committed_len.min(self.len()).max(self.host.len());
+        self.host = self.host.with_len(committed_len);
     }
 }
 
@@ -513,7 +552,8 @@ impl UnalignedMemoryMapping {
             // must be contained in region
             index = unsafe { *self.region_index_lookup.get_unchecked(index - 1) };
             let region = unsafe { self.regions.get_unchecked(index) };
-            cache.insert(region.vm_addr_range(), index);
+            // The committed prefix only grows, so the cached range stays valid.
+            cache.insert(region.committed_vm_addr_range(), index);
             Some((index, region))
         }
     }
@@ -651,6 +691,7 @@ pub struct MemoryMapping {
     sbpf_version: SBPFVersion,
     initialized: bool,
     ty: MemoryMappingType,
+    commits: [PendingCommit; MAX_GROWABLE_REGIONS],
 }
 
 impl fmt::Debug for MemoryMapping {
@@ -734,6 +775,7 @@ impl MemoryMapping {
             sbpf_version,
             initialized: false,
             ty,
+            commits: Default::default(),
         }
     }
 
@@ -767,6 +809,19 @@ impl MemoryMapping {
     ) -> StableResult<HostBuffer, EbpfError> {
         match self.map_fast(access_type, vm_addr, len) {
             Some(host_buffer) => StableResult::Ok(host_buffer),
+            None => self.map_after_miss(access_type, vm_addr, len),
+        }
+    }
+
+    #[cold]
+    fn map_after_miss(
+        &self,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) -> StableResult<HostBuffer, EbpfError> {
+        match self.map_growing(access_type, vm_addr, len) {
+            Some(host_buffer) => StableResult::Ok(host_buffer),
             None => StableResult::Err(self.map_error(access_type, vm_addr, len)),
         }
     }
@@ -779,14 +834,77 @@ impl MemoryMapping {
         self.generate_access_violation_for(region, access_type, vm_addr, len)
     }
 
+    fn map_growing(&self, access_type: AccessType, vm_addr: u64, len: u64) -> Option<HostBuffer> {
+        let (index, region) = self.find_region(vm_addr)?;
+        let commit = self.pending_commit(index)?;
+        if access_type == AccessType::Store && !region.host.is_mutable() {
+            return None;
+        }
+        let begin_offset = vm_addr.checked_sub(region.vm_addr)?;
+        let end_offset = begin_offset.checked_add(len)?;
+        let capacity = region.len() as u64;
+        if end_offset > capacity {
+            return None;
+        }
+        if len != 0 {
+            commit.raise(end_offset.next_multiple_of(COMMIT_STEP).min(capacity) as u32);
+        }
+        region
+            .host_buffer()
+            .get(begin_offset as usize..end_offset as usize)
+    }
+
+    fn pending_commit(&self, region_index: usize) -> Option<&PendingCommit> {
+        self.commits
+            .iter()
+            .find(|commit| commit.region_index == Some(region_index as u32))
+    }
+
+    fn grow(&mut self, access_type: AccessType, vm_addr: u64, len: u64) -> Option<HostBuffer> {
+        let host_buffer = self.map_growing(access_type, vm_addr, len);
+        self.apply_pending_commits();
+        host_buffer
+    }
+
+    fn apply_pending_commits(&mut self) {
+        let regions = match &mut self.ty {
+            MemoryMappingType::Aligned(inner) => &mut inner.regions[..],
+            MemoryMappingType::Unaligned(inner) => &mut inner.regions[..],
+        };
+        for commit in &self.commits {
+            if let Some(region) = commit
+                .region_index
+                .and_then(|index| regions.get_mut(index as usize))
+            {
+                region.raise_committed_len(commit.len.take() as usize);
+            }
+        }
+    }
+
+    fn track_growable_regions(&mut self) -> Result<(), EbpfError> {
+        let mut growable = self
+            .get_regions()
+            .iter()
+            .enumerate()
+            .filter(|(_, region)| region.is_growable())
+            .map(|(index, _)| index);
+        let commits = array::from_fn(|_| PendingCommit {
+            region_index: growable.next().map(|index| index as u32),
+            ..Default::default()
+        });
+        if let Some(index) = growable.next() {
+            return Err(EbpfError::InvalidMemoryRegion(index));
+        }
+        self.commits = commits;
+        Ok(())
+    }
+
     /// Same as [`MemoryMapping::map`], with simpler ABI.
     #[inline(always)]
     fn map_fast(&self, access_type: AccessType, vm_addr: u64, len: u64) -> Option<HostBuffer> {
         debug_assert!(self.initialized);
         match self.find_region(vm_addr).map(|(_index, region)| region) {
-            Some(region)
-                if region.host_buffer().is_mutable() || access_type != AccessType::Store =>
-            {
+            Some(region) if region.host.is_mutable() || access_type != AccessType::Store => {
                 region.vm_to_host_buffer(vm_addr, len)
             }
             _ => None,
@@ -891,6 +1009,17 @@ impl MemoryMapping {
         }
     }
 
+    /// Returns the committed length of the region containing `vm_addr`, see
+    /// [`MemoryRegion::new_growable`]. Equals the region length for other regions.
+    pub fn committed_len(&self, vm_addr: u64) -> Option<usize> {
+        let (index, region) = self.find_region(vm_addr)?;
+        region.vm_addr_range().contains(&vm_addr).then(|| {
+            let pending = self.pending_commit(index);
+            let pending_len = pending.map_or(0, |commit| commit.len.get() as usize);
+            region.host.len().max(pending_len)
+        })
+    }
+
     /// Returns the `MemoryRegion`s in this mapping.
     #[inline(always)]
     pub fn get_regions(&self) -> &[MemoryRegion] {
@@ -907,6 +1036,7 @@ impl MemoryMapping {
     /// again with [`Self::initialize`] before further use.
     pub fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
         self.initialized = false;
+        self.apply_pending_commits();
 
         let regions = match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.regions.as_mut_slice(),
@@ -925,9 +1055,10 @@ impl MemoryMapping {
     pub unsafe fn replace_region(
         &mut self,
         index: usize,
-        region: MemoryRegion,
+        mut region: MemoryRegion,
     ) -> Result<(), EbpfError> {
         debug_assert!(self.initialized);
+        self.apply_pending_commits();
         let regions = self.get_regions();
         let next_region_start = regions
             .get(index.saturating_add(1))
@@ -935,21 +1066,26 @@ impl MemoryMapping {
         if index >= regions.len()
             || regions[index].vm_addr != region.vm_addr
             || region.vm_addr_range().end > next_region_start
+            || (region.is_growable() && !regions[index].is_growable())
         {
             return Err(EbpfError::InvalidMemoryRegion(index));
         }
+        region.raise_committed_len(regions[index].host.len());
         match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.replace_region(index, region),
             MemoryMappingType::Unaligned(inner) => inner.replace_region(index, region),
-        }
+        }?;
+        self.track_growable_regions()
     }
 
     /// Initialize the MemoryMapping
     pub fn initialize(&mut self) -> Result<(), EbpfError> {
+        self.apply_pending_commits();
         let result = match &mut self.ty {
             MemoryMappingType::Aligned(inner) => inner.initialize(),
             MemoryMappingType::Unaligned(inner) => inner.initialize(),
-        };
+        }
+        .and(self.track_growable_regions());
         self.initialized = result.is_ok();
         result
     }
@@ -999,6 +1135,9 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
     len: u64,
 ) -> StableResult<HostBuffer, EbpfError> {
     let memory_mapping = unsafe { context_object.active_mapping_ptr().as_mut() };
+    if let Some(host_buffer) = memory_mapping.grow(access_type, vm_addr, len) {
+        return StableResult::Ok(host_buffer);
+    }
     let regions = memory_mapping.get_regions();
     let Some((region_index, region)) = memory_mapping.find_region(vm_addr) else {
         debug_assert!(memory_mapping.find_region(vm_addr).is_none());
@@ -2247,6 +2386,164 @@ mod test {
             mapping.get_regions_mut()[0] = MemoryRegion::new(&raw const a[..], 4 * MM_REGION_SIZE);
             mapping.initialize().unwrap();
             assert!(can_read(&mapping, 2 * MM_REGION_SIZE));
+        }
+    }
+
+    const PAGE: usize = COMMIT_STEP as usize;
+    const STACK_LEN: usize = 4 * PAGE + 100;
+    type RegionConstructor = fn(*mut [u8], u64) -> MemoryRegion;
+
+    fn both_mapping_configs() -> [Config; 2] {
+        [false, true].map(|aligned_memory_mapping| Config {
+            aligned_memory_mapping,
+            ..Config::default()
+        })
+    }
+
+    fn mapping_over(
+        config: &Config,
+        new_region: RegionConstructor,
+        buffers: &mut [Vec<u8>; 3],
+    ) -> MemoryMapping {
+        let [stack, heap, input] = buffers;
+        let regions = vec![
+            new_region(&raw mut stack[..], ebpf::MM_STACK_START),
+            new_region(&raw mut heap[..], ebpf::MM_HEAP_START),
+            MemoryRegion::new(&raw mut input[..], ebpf::MM_INPUT_START),
+        ];
+        unsafe { MemoryMapping::new(regions, config, SBPFVersion::V3) }.unwrap()
+    }
+
+    fn zeroed_buffers() -> [Vec<u8>; 3] {
+        [vec![0; STACK_LEN], vec![0; PAGE], vec![0; 16]]
+    }
+
+    fn store_one_byte(mapping: &MemoryMapping, vm_addr: u64) {
+        let host = mapping.map(AccessType::Store, vm_addr, 1).unwrap();
+        unsafe { host.ptr_mut().cast::<u8>().write(1) };
+    }
+
+    #[test]
+    fn test_region_size_is_unchanged_by_capacity() {
+        type FieldsWithoutCapacity = (HostBuffer, u64, Option<u16>);
+        assert_eq!(
+            mem::size_of::<MemoryRegion>(),
+            mem::size_of::<FieldsWithoutCapacity>()
+        );
+    }
+
+    #[test]
+    fn test_growable_region_grows_through_shared_map() {
+        let stack = ebpf::MM_STACK_START;
+        for config in both_mapping_configs() {
+            let mapping = mapping_over(&config, MemoryRegion::new_growable, &mut zeroed_buffers());
+            let committed_len = |vm_addr| mapping.committed_len(vm_addr).unwrap();
+            assert_eq!(committed_len(stack), 0);
+            assert_eq!(committed_len(ebpf::MM_INPUT_START), 16);
+
+            store_one_byte(&mapping, stack + PAGE as u64);
+            assert_eq!(committed_len(stack), 2 * PAGE);
+            let reloaded = mapping
+                .map(AccessType::Load, stack + PAGE as u64, 1)
+                .unwrap();
+            assert_eq!(unsafe { *reloaded.ptr().cast::<u8>() }, 1);
+
+            store_one_byte(&mapping, stack + STACK_LEN as u64 - 1);
+            assert_eq!(committed_len(stack), STACK_LEN);
+            assert_eq!(committed_len(ebpf::MM_HEAP_START), 0);
+        }
+    }
+
+    #[test]
+    fn test_committed_len_survives_initialize_and_replace_region() {
+        let (stack, heap) = (ebpf::MM_STACK_START, ebpf::MM_HEAP_START);
+        for config in both_mapping_configs() {
+            let mut buffers = zeroed_buffers();
+            let mut mapping = mapping_over(&config, MemoryRegion::new_growable, &mut buffers);
+            store_one_byte(&mapping, stack + 2 * PAGE as u64);
+            store_one_byte(&mapping, heap);
+
+            mapping.initialize().unwrap();
+            assert_eq!(mapping.committed_len(stack), Some(3 * PAGE));
+            assert_eq!(mapping.committed_len(heap), Some(PAGE));
+
+            store_one_byte(&mapping, stack + 3 * PAGE as u64);
+            let (index, region) = mapping.find_region(stack).unwrap();
+            unsafe { mapping.replace_region(index, region.clone()) }.unwrap();
+            assert_eq!(mapping.committed_len(stack), Some(4 * PAGE));
+
+            let smaller = MemoryRegion::new_growable(&raw mut buffers[1][..], stack);
+            unsafe { mapping.replace_region(index, smaller) }.unwrap();
+            assert_eq!(mapping.committed_len(stack), Some(PAGE));
+        }
+    }
+
+    #[test]
+    fn test_make_immutable_keeps_and_redirect_clears_capacity() {
+        let mut buffers = zeroed_buffers();
+        let mut region = MemoryRegion::new_growable(&raw mut buffers[0][..], ebpf::MM_STACK_START);
+        region.raise_committed_len(PAGE);
+        let mut immutable = region.clone();
+        immutable.make_immutable();
+        assert_eq!((immutable.host.len(), immutable.len()), (PAGE, STACK_LEN));
+        unsafe { region.redirect(&raw mut buffers[2][..]) };
+        assert_eq!(
+            (region.host.len(), region.capacity, region.len()),
+            (16, 0, 16)
+        );
+    }
+
+    #[test]
+    fn test_growable_regions_rejected_as_replacement_and_beyond_limit() {
+        let config = Config::default();
+        let mut buffers = zeroed_buffers();
+        let mut mapping = mapping_over(&config, MemoryRegion::new_growable, &mut buffers);
+        let input = MemoryRegion::new_growable(&raw mut buffers[2][..], ebpf::MM_INPUT_START);
+        let (index, _) = mapping.find_region(ebpf::MM_INPUT_START).unwrap();
+        assert!(unsafe { mapping.replace_region(index, input) }.is_err());
+
+        let regions = (1u64..=3)
+            .map(|slot| {
+                let buffer = Box::leak(Box::new([0u8; 16]));
+                MemoryRegion::new_growable(&raw mut buffer[..], slot * ebpf::MM_REGION_SIZE)
+            })
+            .collect();
+        let result = unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3) };
+        assert!(matches!(result, Err(EbpfError::InvalidMemoryRegion(2))));
+    }
+
+    #[test]
+    fn test_growable_region_maps_like_fixed_region_and_commits_only_nonempty_hits() {
+        let stack_len = STACK_LEN as u64;
+        for config in both_mapping_configs() {
+            for (offset, len) in [
+                (0, 0),
+                (stack_len, 0),
+                (stack_len + 1, 0),
+                (stack_len - 8, 8),
+                (stack_len - 4, 8),
+                (stack_len, 1),
+                (PAGE as u64 - 4, 8),
+                (0, stack_len + 1),
+                (1, u64::MAX),
+                (u64::MAX, 1),
+            ] {
+                for access_type in [AccessType::Load, AccessType::Store] {
+                    let map = |new_region| {
+                        let mapping = mapping_over(&config, new_region, &mut zeroed_buffers());
+                        let vm_addr = ebpf::MM_STACK_START.wrapping_add(offset);
+                        let result = mapping
+                            .map(access_type, vm_addr, len)
+                            .map(|host| host.len());
+                        let committed_len = mapping.committed_len(ebpf::MM_STACK_START).unwrap();
+                        (format!("{result:?}"), committed_len)
+                    };
+                    let (growable, committed_len) = map(MemoryRegion::new_growable);
+                    let context = (config.aligned_memory_mapping, offset, len, access_type);
+                    assert_eq!(growable, map(MemoryRegion::new).0, "{context:?}");
+                    assert_eq!(committed_len == 0, !growable.starts_with("Ok") || len == 0);
+                }
+            }
         }
     }
 }
