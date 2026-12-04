@@ -4970,6 +4970,58 @@ fn test_access_violation_handler_consumes_instruction_meter() {
 }
 
 #[test]
+fn test_access_violation_handler_maps_load() {
+    use solana_sbpf::test_utils::run_program;
+    use std::rc::Rc;
+
+    let input = [0xAAu8; 8];
+    let mut grown = vec![0xAAu8; 8];
+    grown.extend_from_slice(&0x8877665544332211u64.to_le_bytes());
+    let grown = Rc::new(grown);
+    // The load is past the end of the input region. The handler redirects the region to a longer
+    // buffer, so the load only succeeds on the second attempt. V0 uses the unaligned memory mapping
+    // and V4 the aligned one.
+    for version in [SBPFVersion::V0, SBPFVersion::V4] {
+        for (load, expected) in [
+            ("ldxb", 0x11),
+            ("ldxh", 0x2211),
+            ("ldxw", 0x44332211),
+            ("ldxdw", 0x8877665544332211),
+        ] {
+            let config = Config {
+                enabled_sbpf_versions: version..=version,
+                ..Config::default()
+            };
+            test_interpreter_and_jit_asm!(
+                &format!(
+                    "
+                    {load} r0, [r1+8]
+                    exit"
+                ),
+                config,
+                &raw const input[..],
+                TestContextObject::new(2),
+                ProgramResult::Ok(expected),
+                run => |executable, context_object, mut input_region, mode| {
+                    let grown = grown.clone();
+                    input_region.access_violation_handler_payload = Some(0);
+                    run_program(
+                        executable,
+                        context_object,
+                        vec![input_region],
+                        Some(Box::new(move |_, region, _, _, _, _| {
+                            // SAFETY: `grown` is kept alive by the handler for as long as the mapping is.
+                            unsafe { region.redirect(&raw const grown[..]) };
+                        })),
+                        mode,
+                    )
+                },
+            );
+        }
+    }
+}
+
+#[test]
 fn test_err_callx_oob_and_call_depth_exceeded() {
     for &sbpf_version in SBPFVersion::ALL {
         let config = Config {
