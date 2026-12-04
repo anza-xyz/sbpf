@@ -590,8 +590,15 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
                 ebpf::BPF_STX => memory.store_reg(size, dst, src),
                 _ => unreachable!(),
             };
-            load_next_insn_addr(out);
-            invoke_support(out, helper);
+            if op & ebpf::BPF_CLS_MASK == ebpf::BPF_LDX
+                && src == frame_ptr
+                && !version.manual_stack_frame_bump()
+            {
+                stack_load(out, size, dst, helper);
+            } else {
+                load_next_insn_addr(out);
+                invoke_support(out, helper);
+            }
         }
         ebpf::LD_1B_REG
         | ebpf::LD_2B_REG
@@ -730,6 +737,39 @@ pub(in crate::codegen) fn interpreter_dispatch(out: &mut InterpreterGenerator) {
         ; =>overrun
         ; lea RTEMP, [ BYTE size + RINSN ]
         ;; terminate(out, SIG_EXECUTION_OVERRUN)
+    );
+}
+
+/// Load `size` bytes at `r10` plus offset into `dst`.
+///
+/// Calls the `fallback` support function to handle the access when `FastStackAccess` is not
+/// applicable.
+pub(super) fn stack_load<G: Generator + ?Sized>(
+    out: &mut G,
+    size: AccessSize,
+    dst: Reg,
+    fallback: u32,
+) {
+    assert!(dst != Reg::FRAME_PTR);
+    let [slow, done] = std::array::from_fn(|_| out.new_dynamic_label());
+    load_next_insn_addr(out);
+    x64asm!(out
+        ; movsx Rq(dst), WORD [RTEMP - 6]
+        ; add Rq(dst), [BYTE frame_disp!(stack_check) + rbp]
+        ; js BYTE =>slow
+        ; mov RTEMP, [BYTE frame_disp!(stack_base) + rbp]
+    );
+    match size {
+        AccessSize::B => x64asm!(out; movzx Rd(dst), BYTE [RTEMP + Rq(dst)]),
+        AccessSize::H => x64asm!(out; movzx Rd(dst), WORD [RTEMP + Rq(dst)]),
+        AccessSize::W => x64asm!(out; mov Rd(dst), DWORD [RTEMP + Rq(dst)]),
+        AccessSize::DW => x64asm!(out; mov Rq(dst), QWORD [RTEMP + Rq(dst)]),
+    }
+    x64asm!(out
+        ; jmp BYTE =>done
+        ; =>slow
+        ;; invoke_support(out, fallback)
+        ; =>done
     );
 }
 

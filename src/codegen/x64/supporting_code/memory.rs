@@ -81,7 +81,7 @@ impl MemoryHelpers {
             ; mov rsi, Rq(src)
             ; movsx rdx, WORD [RTEMP - 6]
             ; add rsi, rdx
-            ; mov rdi, [BYTE frame_disp!(memory) + rbp]
+            ; mov rdi, [DWORD frame_disp!(DWORD memory) + rbp]
             ; mov rax, QWORD first_attempt
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; call rax
@@ -102,7 +102,7 @@ impl MemoryHelpers {
                 }
             ; movsx rdx, WORD [RTEMP - 6]
             ; add rsi, rdx
-            ; mov rdi, [BYTE frame_disp!(vm) + rbp]
+            ; mov rdi, [DWORD frame_disp!(DWORD vm) + rbp]
             ; lea rdx, [ BYTE SYSV64_STACK_ALLOCATION + rsp ]
             ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
@@ -142,7 +142,7 @@ impl MemoryHelpers {
             ; mov rsi, Rq(dst)
             ; movsx rdi, WORD [RTEMP - 6]
             ; add rsi, rdi
-            ; mov rdi, [BYTE frame_disp!(memory) + rbp]
+            ; mov rdi, [DWORD frame_disp!(DWORD memory) + rbp]
             ; mov rax, QWORD first_attempt
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; call rax
@@ -165,7 +165,7 @@ impl MemoryHelpers {
                 }
             ; movsx rdi, WORD [RTEMP - 6]
             ; add rsi, rdi
-            ; mov rdi, [BYTE frame_disp!(vm) + rbp]
+            ; mov rdi, [DWORD frame_disp!(DWORD vm) + rbp]
             ; lea rcx, [ BYTE SYSV64_STACK_ALLOCATION + rsp ]
             ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
