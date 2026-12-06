@@ -590,14 +590,21 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
                 ebpf::BPF_STX => memory.store_reg(size, dst, src),
                 _ => unreachable!(),
             };
-            if op & ebpf::BPF_CLS_MASK == ebpf::BPF_LDX
-                && src == frame_ptr
-                && !version.manual_stack_frame_bump()
-            {
-                stack_load(out, size, dst, helper);
-            } else {
-                load_next_insn_addr(out);
-                invoke_support(out, helper);
+            let fast_stack = !version.manual_stack_frame_bump();
+            match op & ebpf::BPF_CLS_MASK {
+                ebpf::BPF_LDX if fast_stack && src == Reg::FRAME_PTR => {
+                    stack_load(out, size, dst, helper)
+                }
+                ebpf::BPF_ST if fast_stack && dst == Reg::FRAME_PTR => {
+                    stack_store(out, size, None, helper)
+                }
+                ebpf::BPF_STX if fast_stack && dst == Reg::FRAME_PTR => {
+                    stack_store(out, size, Some(src), helper)
+                }
+                _ => {
+                    load_next_insn_addr(out);
+                    invoke_support(out, helper);
+                }
             }
         }
         ebpf::LD_1B_REG
@@ -773,6 +780,52 @@ pub(super) fn stack_load<G: Generator + ?Sized>(
     );
 }
 
+/// Store `size` bytes of `src` (or of the immediate) at `r10` plus offset.
+///
+/// Calls the `fallback` support function to handle the access when `FastStackAccess` is not
+/// applicable.
+pub(super) fn stack_store<G: Generator + ?Sized>(
+    out: &mut G,
+    size: AccessSize,
+    src: Option<Reg>,
+    fallback: u32,
+) {
+    let [slow, done] = std::array::from_fn(|_| out.new_dynamic_label());
+    load_next_insn_addr(out);
+    x64asm!(out
+        // Every other register holds something, so `RINSN` makes room for the address.
+        ; push RINSN
+        ; movsx RINSN, WORD [RTEMP - 6]
+        ; add RINSN, [BYTE frame_disp!(stack_check) + rbp]
+        ; js BYTE =>slow
+        ; add RINSN, [BYTE frame_disp!(stack_base) + rbp]
+    );
+    let value = match (src, size) {
+        (Some(src), _) => u8::from(src),
+        (None, AccessSize::DW) => {
+            x64asm!(out; movsxd RTEMP, DWORD [RTEMP - 4]);
+            RTEMP
+        }
+        (None, _) => {
+            x64asm!(out; mov WTEMP, DWORD [RTEMP - 4]);
+            RTEMP
+        }
+    };
+    match size {
+        AccessSize::B => x64asm!(out; mov BYTE [RINSN], Rb(value)),
+        AccessSize::H => x64asm!(out; mov WORD [RINSN], Rw(value)),
+        AccessSize::W => x64asm!(out; mov DWORD [RINSN], Rd(value)),
+        AccessSize::DW => x64asm!(out; mov QWORD [RINSN], Rq(value)),
+    }
+    x64asm!(out
+        ; pop RINSN
+        ; jmp BYTE =>done
+        ; =>slow
+        ;; invoke_pushed_support(out, fallback)
+        ; =>done
+    );
+}
+
 /// Load the address of the BPF instruction following the current one into `RTEMP`.
 fn load_next_insn_addr<G: Generator + ?Sized>(out: &mut G) {
     x64asm!(out
@@ -785,8 +838,13 @@ fn load_next_insn_addr<G: Generator + ?Sized>(out: &mut G) {
 fn invoke_support<G: Generator + ?Sized>(out: &mut G, support_addr: u32) {
     // Every other register holds something, so `RINSN` makes room for the target. The JIT code
     // does not need to be within reach of a 32-bit displacement from the supports.
+    x64asm!(out; push RINSN);
+    invoke_pushed_support(out, support_addr);
+}
+
+/// [`invoke_support`] after `RINSN` has been pushed.
+fn invoke_pushed_support<G: Generator + ?Sized>(out: &mut G, support_addr: u32) {
     x64asm!(out
-        ; push RINSN
         ; mov eax, DWORD support_addr as i32
         ; call rax
         ; pop RINSN
