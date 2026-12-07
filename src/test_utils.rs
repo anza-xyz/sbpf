@@ -404,6 +404,12 @@ macro_rules! test_interpreter_and_jit {
             let $mode = &mut $crate::vm::ExecutionMode::Interpreted;
             $run
         };
+        // Once the budget runs out, the modes may disagree about how many of the stores preceding
+        // the exhaustion reached memory, so the input memory is only compared otherwise.
+        let compare_input_mem = !matches!(
+            result_interpreter,
+            $crate::error::ProgramResult::Err($crate::error::EbpfError::ExceededMaxInstructions)
+        );
         #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
         for parrot in [false, true] {
             let mode_name = if parrot { "parrot jit" } else { "jit" };
@@ -460,8 +466,8 @@ macro_rules! test_interpreter_and_jit {
                         );
                         diverged = true;
                     }
-                    unsafe {
-                        let input_after_interp = host_buffer.ptr().as_ref().unwrap();
+                    if compare_input_mem {
+                        let input_after_interp = unsafe { host_buffer.ptr().as_ref().unwrap() };
                         if input_after_interp != jit_input_mem {
                             println!(
                                 "[{mode_name}] input memory buffer is different: interp({:x?}), jit({:x?})",
@@ -528,13 +534,15 @@ macro_rules! test_interpreter_and_jit {
                 );
                 diverged = true;
             }
-            let input_after_interp = unsafe { host_buffer.ptr().as_ref().unwrap() };
-            if input_after_interp != parrot_input_mem {
-                println!(
-                    "[{mode_name}] input memory buffer is different: interp({:x?}), parrot({:x?})",
-                    input_after_interp, parrot_input_mem,
-                );
-                diverged = true;
+            if compare_input_mem {
+                let input_after_interp = unsafe { host_buffer.ptr().as_ref().unwrap() };
+                if input_after_interp != parrot_input_mem {
+                    println!(
+                        "[{mode_name}] input memory buffer is different: interp({:x?}), parrot({:x?})",
+                        input_after_interp, parrot_input_mem,
+                    );
+                    diverged = true;
+                }
             }
             if !compare_register_trace(&_trace_interpreter, &parrot.register_trace) {
                 println!("[{mode_name}] register trace diverged");
