@@ -4907,43 +4907,63 @@ fn test_max_call_depth_zero() {
 }
 
 #[test]
-fn test_access_violation_handler_consumes_instruction_meter() {
+fn test_access_violation_handler() {
     use solana_sbpf::test_utils::run_program;
     use std::{cell::RefCell, rc::Rc};
 
     const HANDLER_COST: u64 = 10;
-    let input = [0u8; 8];
-    // The input region is read-only. The first store to it invokes the handler, which consumes from
-    // the instruction meter and redirects the region to a writable copy.
-    test_interpreter_and_jit_asm!(
-        "
-        add64 r10, 0
-        mov64 r6, r1
-        stb [r6], 7
-        ldxb r0, [r6]
-        stb [r6+1], 8
-        ldxb r1, [r6+1]
-        add64 r0, r1
-        exit",
-        &raw const input[..],
-        TestContextObject::new(8 + HANDLER_COST),
-        ProgramResult::Ok(15),
-        run => |executable, context_object, mut input_region, mode| {
-            let copy = Rc::new(RefCell::new(input.to_vec()));
-            input_region.access_violation_handler_payload = Some(0);
-            run_program(
-                executable,
-                context_object,
-                vec![input_region],
-                Some(Box::new(move |context_object, region, _, _, _, _| {
-                    context_object.consume(HANDLER_COST);
-                    // SAFETY: `copy` is kept alive by the handler for as long as the mapping is.
-                    unsafe { region.redirect(&raw mut copy.borrow_mut()[..]) };
-                })),
-                mode,
-            )
-        },
-    );
+    let input = [0xAAu8; 8];
+    let mut grown = input.to_vec();
+    grown.extend_from_slice(&0x8877665544332211u64.to_le_bytes());
+    // The input region is read-only and too short. The first store to it or load past its end
+    // invokes the handler, which consumes from the instruction meter and redirects the region to a
+    // longer, writable copy, so the access only succeeds on the second attempt. V0 uses the
+    // unaligned memory mapping and V4 the aligned one.
+    for version in [SBPFVersion::V0, SBPFVersion::V4] {
+        for (size, loaded, stored) in [
+            ("b", 0x11, 0x44),
+            ("h", 0x2211, 0x3344),
+            ("w", 0x44332211, 0x11223344),
+            ("dw", 0x8877665544332211, 0x11223344),
+        ] {
+            for (access, instruction_count, expected) in [
+                (format!("ldx{size} r0, [r1+8]"), 2, loaded),
+                (
+                    format!("st{size} [r1], 0x11223344\nldx{size} r0, [r1]"),
+                    3,
+                    stored,
+                ),
+            ] {
+                let config = Config {
+                    enabled_sbpf_versions: version..=version,
+                    ..Config::default()
+                };
+                test_interpreter_and_jit_asm!(
+                    &format!("{access}\nexit"),
+                    config,
+                    &raw const input[..],
+                    TestContextObject::new(instruction_count + HANDLER_COST),
+                    ProgramResult::Ok(expected),
+                    run => |executable, context_object, mut input_region, mode| {
+                        let copy = Rc::new(RefCell::new(grown.clone()));
+                        input_region.access_violation_handler_payload = Some(0);
+                        run_program(
+                            executable,
+                            context_object,
+                            vec![input_region],
+                            Some(Box::new(move |context_object, region, _, _, _, _| {
+                                context_object.consume(HANDLER_COST);
+                                // SAFETY: `copy` is kept alive by the handler for as long as the
+                                // mapping is.
+                                unsafe { region.redirect(&raw mut copy.borrow_mut()[..]) };
+                            })),
+                            mode,
+                        )
+                    },
+                );
+            }
+        }
+    }
 }
 
 #[test]
