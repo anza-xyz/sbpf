@@ -38,8 +38,6 @@ const R14: u8 = 14;
 const R15: u8 = 15;
 
 // Internal registers. Keep in sync with the `.alias`es in `x64asm!`.
-const RINSN: u8 = RAX;
-
 const RTEMP: u8 = RCX;
 
 const RMETER: u8 = RDX;
@@ -120,6 +118,33 @@ macro_rules! x64asm {
     }};
 }
 
+/// The displacement from `rbp` of the `field` of the [`Frame`] as `BYTE` one.
+///
+/// Not `rbp => Frame[BYTE -1].field`, as dynasm computes the displacement of that as an `i8`, which
+/// cannot hold the size of the `Frame` if it is 128 bytes or more. The fields beyond the reach of a
+/// byte displacement have to be accessed as `rbp => Frame[-1].field` (see [`Frame`].)
+macro_rules! frame {
+    ($field:ident) => {
+        $crate::codegen::x64::frame_displacement(std::mem::offset_of!(Frame, $field))
+    };
+}
+
+/// See [`frame!`].
+///
+/// # Panics
+///
+/// If the displacement does not fit in a byte, which guest code templates rely on.
+fn frame_displacement(field_offset: usize) -> i8 {
+    let displacement = field_offset.wrapping_sub(std::mem::size_of::<Frame>()) as isize;
+    i8::try_from(displacement).expect("the frame field is out of reach of a byte displacement")
+}
+
+/// The displacement from `rbp` of [`Frame::operands`] `index`, see [`frame!`].
+fn frame_operand(index: usize) -> i8 {
+    let offset = std::mem::offset_of!(Frame, operands);
+    frame_displacement(offset.checked_add(index.checked_mul(8).unwrap()).unwrap())
+}
+
 mod entry;
 mod insn;
 mod relocation;
@@ -128,13 +153,13 @@ pub(super) mod supporting_code;
 pub(super) use entry::enter;
 use entry::Frame;
 pub(super) use insn::{
-    aux_template, bpf_insn, interpreter_dispatch, interpreter_taken_branch, island,
-    jit_taken_branch,
+    aux_template, bpf_insn, interpreter_dispatch, interpreter_jump, interpreter_taken_branch,
+    island, jit_taken_branch,
 };
 pub(super) use relocation::{
     TemplateRelocation, TemplateRelocationKind, MAX_JIT_TEMPLATE_SIZE, MAX_RELOCATIONS,
 };
-use supporting_code::SupportingCode;
+pub(super) use supporting_code::{SupportEntries, SupportEntry, SupportingCode};
 
 /// Declare a function or a function pointer type with the ABI of the host functions that the
 /// generated code calls.
@@ -149,10 +174,19 @@ pub(super) use host_abi;
 /// The JIT output gets an island at most this many bytes apart.
 pub(super) const ISLAND_INTERVAL: usize = 1 << 30;
 
+/// The JIT output gets a copy of the [`SupportingCode`] at most this many bytes apart, so that the
+/// relative `call`s to it reach.
+pub(super) const SUPPORTS_INTERVAL: usize = 1 << 30;
+
+/// The alignment of the copies of the [`SupportingCode`].
+pub(super) const SUPPORTS_ALIGNMENT: usize = 16;
+
 /// The entries of an island.
 ///
 /// The templates refer to the entries of the latest island by the global labels of
 /// [`Self::of_global`].
+// Named after the global labels.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, Copy, Debug)]
 pub(super) enum IslandEntry {
     /// For `pc_section` entries that are not valid jump targets (e.g. the second halves of 16
@@ -164,16 +198,22 @@ pub(super) enum IslandEntry {
     SigInvalidInsn,
     /// Terminate as the instruction meter is exceeded.
     SigMeterExceeded,
+    /// Terminate as the instruction meter is exceeded if `RINSN` is at or past `RMETER`, and
+    /// otherwise as the execution ran past the end of the text section, for the interpreter, which
+    /// has no code after the last instruction to catch it. `RINSN` points at where the next
+    /// instruction would be.
+    SigExceededOrOverrun,
 }
 
 impl IslandEntry {
-    pub(super) const COUNT: usize = 3;
+    pub(super) const COUNT: usize = 4;
 
     /// The entry that the global label `name` refers to.
     pub(super) fn of_global(name: &str) -> Option<Self> {
         match name {
             "sig_invalid_insn" => Some(Self::SigInvalidInsn),
             "sig_meter_exceeded" => Some(Self::SigMeterExceeded),
+            "sig_exceeded_or_overrun" => Some(Self::SigExceededOrOverrun),
             _ => None,
         }
     }
@@ -188,11 +228,14 @@ pub(super) fn map_interpreter(len: usize) -> Mapping {
     Mapping::sub2g(len)
 }
 
-/// The interpreter steps are 128 bytes.
-pub(super) const INTERPRETER_STEP_SIZE_LOG2: u8 = 7;
+/// The interpreter steps are 64 bytes, a cache line, or 128 with the calls of the tracer.
+pub(super) const INTERPRETER_STEP_SIZE_LOG2: u8 = if cfg!(feature = "tracer") { 7 } else { 6 };
 
 /// `int3`, to fill the unused space of the interpreter steps.
 pub(super) const TRAP_FILL: u8 = 0xcc;
 
 /// The encoding of an absolute 32-bit relocation, for `Generator::template_reloc`.
 const ABSOLUTE_DWORD: u8 = 0xc2;
+
+/// The encoding of a relative 32-bit relocation, for `Generator::support_reloc`.
+const RELATIVE_DWORD: u8 = 0x02;
