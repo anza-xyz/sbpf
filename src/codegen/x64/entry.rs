@@ -146,8 +146,6 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
             lateout("r13") _,
             lateout("r14") _,
             lateout("r15") _,
-            lateout("xmm0") _,
-            lateout("xmm1") _,
             clobber_abi("sysv64")
         );
     }
