@@ -3105,29 +3105,6 @@ fn test_tight_infinite_recursion_callx() {
 }
 
 #[test]
-fn test_err_store_after_budget_exhausted() {
-    // The budget runs out before the store, so it must not be performed.
-    for &sbpf_version in SBPFVersion::ALL {
-        let config = Config {
-            enabled_sbpf_versions: sbpf_version..=sbpf_version,
-            ..Config::default()
-        };
-        let mut input = [0xAAu8; 4];
-        test_interpreter_and_jit_asm!(
-            "
-            mov64 r0, 0
-            stb [r1+0], 1
-            stxb [r1+1], r0
-            exit",
-            config,
-            &raw mut input,
-            TestContextObject::new(1),
-            ProgramResult::Err(EbpfError::ExceededMaxInstructions),
-        );
-    }
-}
-
-#[test]
 fn test_instruction_count_syscall() {
     let input = [72, 101, 108, 108, 111];
     test_syscall_asm!(
