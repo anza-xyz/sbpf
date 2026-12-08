@@ -170,6 +170,9 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
     let (Some(dst), Some(src)) = (opcode.dst(), opcode.src()) else {
         return invalid_insn(out);
     };
+    if opcode.is_invalid(version) {
+        return invalid_insn(out);
+    }
 
     match op {
         ebpf::NEG32 if !version.disable_neg() => x64asm!(out; neg Rd(dst)),
