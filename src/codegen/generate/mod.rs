@@ -7,6 +7,7 @@ pub(super) use interpreter::{interpreter, interpreter_step, InterpreterGenerator
 pub use jit::jit_templates;
 
 use super::arch::TemplateRelocationKind;
+use crate::ebpf;
 use crate::program::SBPFVersion;
 use dynasmrt::components::{LabelRegistry, PatchLoc, RelocRegistry};
 use dynasmrt::relocations::{Relocation, RelocationKind};
@@ -17,6 +18,9 @@ use dynasmrt::{AssemblyOffset, DynamicLabel};
 pub(super) struct Reg(pub(super) u8);
 
 impl Reg {
+    /// The frame pointer (r10).
+    pub(super) const FRAME_PTR: Reg = Reg(ebpf::FRAME_PTR_REG as u8);
+
     /// The number of the BPF registers.
     pub(super) const COUNT: usize = 11;
     pub(super) const ALL: [Reg; Self::COUNT] = const {
@@ -68,6 +72,22 @@ impl TemplateOpcode {
     /// The source register field.
     pub(super) const fn src(self) -> Option<Reg> {
         Reg::new((self.0 >> 12) as u8)
+    }
+
+    /// Whether the instruction should be considered invalid.
+    pub(super) fn is_invalid(self, version: SBPFVersion) -> bool {
+        let op = self.op();
+        // Only store and add_imm instructions may modify r10 in sBPFv{1,2}.
+        let is_store = if version.move_memory_instruction_classes() {
+            matches!(
+                op & ebpf::BPF_ALU_OP_MASK,
+                ebpf::BPF_1B | ebpf::BPF_2B | ebpf::BPF_4B | ebpf::BPF_8B
+            ) && op & ebpf::BPF_CLS_MASK == ebpf::BPF_ALU64_STORE
+        } else {
+            matches!(op & ebpf::BPF_CLS_MASK, ebpf::BPF_ST | ebpf::BPF_STX)
+        };
+        let bumps_r10 = version.manual_stack_frame_bump() && op == ebpf::ADD64_IMM;
+        self.dst() == Some(Reg::FRAME_PTR) && !is_store && !bumps_r10
     }
 }
 
