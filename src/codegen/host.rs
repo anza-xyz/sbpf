@@ -293,23 +293,7 @@ host_abi! {
         value: u64,
         meter: &mut MeterSlots,
     ) -> HostCallResult {
-        const { assert!(cfg!(target_endian = "little")) };
-        // SAFETY:
-        //
-        // Contract from `mem::transmute_copy`: This function will unsafely assume the pointer
-        // `src` is valid for `size_of::<Dst>` bytes by transmuting `&Src` to `&Dst` and then
-        // reading the `&Dst` (except that this is done in a way that is correct even when `&Dst`
-        // has stricter alignment requirements than `&Src`).
-        //
-        // Contract from `mem::transmute_copy`: This function triggers undefined behavior if `Dst`
-        // is larger than `Src`.
-        //
-        // Evidence: `store` is only instantiated for `u8`, `u16`, `u32` and `u64` (see
-        // `MemoryFunctions::FUNCTIONS`), which are not larger than `u64`, and for which any bytes
-        // are a valid value. `&value` is valid for 8 bytes, of which the first `size_of::<T>()`
-        // are read, which on little endian are the low ones, so the value is truncated as
-        // intended.
-        let value = unsafe { std::mem::transmute_copy::<u64, T>(&value) };
+        let value = T::truncated_from(value);
         if vm.memory().store_first_attempt::<T>(value, vm_addr) {
             return HostCallResult::ok(0);
         }
