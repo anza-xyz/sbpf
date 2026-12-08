@@ -18,14 +18,14 @@ impl SupportingCode {
         let [outside, too_deep, interpreted, resolved] = [(); 4].map(|()| out.new_dynamic_label());
         let insn_mask = (ebpf::INSN_SIZE as i8).checked_neg().unwrap();
         x64asm!(out
-            ; sub QWORD rbp => Frame[BYTE -1].calls_remaining, 1
+            ; sub QWORD [BYTE frame_disp!(calls_remaining) + rbp], 1
             // `jbe` rather than `jz`, to also catch `calls_remaining` having been 0.
             ; jbe =>too_deep
         );
         if callee == Callee::AbsoluteAddress {
             x64asm!(out
-                ; sub rax, rbp => Frame[BYTE -1].text_section
-                ; cmp rax, rbp => Frame[BYTE -1].text_section_len
+                ; sub rax, [BYTE frame_disp!(text_section) + rbp]
+                ; cmp rax, [BYTE frame_disp!(text_section_len) + rbp]
                 ; jae =>outside
                 ; and rax, BYTE insn_mask
             );
@@ -34,26 +34,26 @@ impl SupportingCode {
             // For converting the meter back once the callee returns.
             ; push RTEMP
             ; mov RTEMP, rax
-            ; add rax, rbp => Frame[BYTE -1].text_section
+            ; add rax, [BYTE frame_disp!(text_section) + rbp]
             // Meter adjustments mirror the logic of the taken branch instruction.
             ; add RMETER, rax
             ; sub RMETER, [rsp]
-            ; cmp QWORD rbp => Frame[BYTE -1].jit_pc_section, 0
+            ; cmp QWORD [BYTE frame_disp!(jit_pc_section) + rbp], 0
             ; je =>interpreted
 
             ; shr RTEMP, 1
-            ; add RTEMP, rbp => Frame[BYTE -1].jit_pc_section
+            ; add RTEMP, [BYTE frame_disp!(jit_pc_section) + rbp]
             ; mov WTEMP, [RTEMP]
-            ; add RTEMP, rbp => Frame[BYTE -1].code
+            ; add RTEMP, [BYTE frame_disp!(code) + rbp]
             ; add rax, BYTE ebpf::INSN_SIZE as i8
-            ; mov rbp => Frame[BYTE -1].next_insn, rax
+            ; mov [BYTE frame_disp!(next_insn) + rbp], rax
             ; mov RINSN, [rsp + 16]
             ; jmp =>resolved
 
             ; =>interpreted
             ; movzx RTEMP, WORD [rax]
             ; shl RTEMP, InterpreterGenerator::STEP_SIZE_LOG2 as i8
-            ; add RTEMP, rbp => Frame[BYTE -1].code
+            ; add RTEMP, [BYTE frame_disp!(code) + rbp]
             ; add RINSN, BYTE ebpf::INSN_SIZE as i8
 
             ; =>resolved
@@ -68,7 +68,7 @@ impl SupportingCode {
             // The extra push keeps the stack aligned for the call.
             ; push R10
             ; push R10
-            ; add R10, rbp => Frame[BYTE -1].stack_frame_bump
+            ; add R10, [BYTE frame_disp!(stack_frame_bump) + rbp]
             ;; debug_assert_bpf_call_stack_alignment(out)
             ; call RTEMP
             ; pop R10
@@ -81,7 +81,7 @@ impl SupportingCode {
             // `EXIT` left the remaining budget in `RMETER`, convert back to the instruction
             // limit.
             ; add RMETER, RTEMP
-            ; add QWORD rbp => Frame[BYTE -1].calls_remaining, 1
+            ; add QWORD [BYTE frame_disp!(calls_remaining) + rbp], 1
             ; ret
 
             ; =>outside
@@ -99,8 +99,8 @@ impl SupportingCode {
         x64asm!(out
             ; movsxd rax, DWORD [RTEMP - 4]
             ; lea rax, [RTEMP + rax * 8]
-            ; sub rax, rbp => Frame[BYTE -1].text_section
-            ; cmp rax, rbp => Frame[BYTE -1].text_section_len
+            ; sub rax, [BYTE frame_disp!(text_section) + rbp]
+            ; cmp rax, [BYTE frame_disp!(text_section_len) + rbp]
             ; jae =>invalid
             ;; Self::internal_call(out, Callee::CheckedOffset)
 
@@ -128,7 +128,7 @@ impl SupportingCode {
         x64asm!(out
             ; =>common
             ;; validate_meter(out)
-            ; sub rax, rbp => Frame[BYTE -1].text_section_host_to_vm
+            ; sub rax, [BYTE frame_disp!(text_section_host_to_vm) + rbp]
             ;; Self::internal_call(out, Callee::AbsoluteAddress)
         );
 
@@ -166,14 +166,14 @@ impl SupportingCode {
             ;; const { assert!(RMETER == RDX) }
             ; sub RMETER, RTEMP
             ; shr RMETER, 3
-            ; mov rcx, rbp => Frame[BYTE -1].function_registry
+            ; mov rcx, [BYTE frame_disp!(function_registry) + rbp]
             ;; debug_assert_sysv64_call_stack_alignment(out)
-            ; mov rax, rbp => Frame[BYTE -1].call_dispatcher
+            ; mov rax, [BYTE frame_disp!(call_dispatcher) + rbp]
             ; call rax
             ; cmp dl, HostCallStatus::CallInternal as i8
             ; jne =>not_internal
             ; shl rax, 3
-            ; add rax, rbp => Frame[BYTE -1].text_section
+            ; add rax, [BYTE frame_disp!(text_section) + rbp]
             ;; reload_after_sysv64_call(out)
             ;; Self::internal_call(out, Callee::AbsoluteAddress)
 
@@ -205,7 +205,7 @@ impl SupportingCode {
             ; sub RMETER, RTEMP
             ; shr RMETER, 3
             ;; debug_assert_sysv64_call_stack_alignment(out)
-            ; mov rax, rbp => Frame[BYTE -1].call_dispatcher
+            ; mov rax, [BYTE frame_disp!(call_dispatcher) + rbp]
             ; call rax
             // The syscall consumes the meter even if it failed.
             ; mov RTEMP, [ BYTE SPILL_PUSHED_RTEMP + rsp ]

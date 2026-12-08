@@ -79,9 +79,9 @@ impl MemoryHelpers {
             ; mov rsi, Rq(src)
             ; movsx rdx, WORD [RTEMP - 6]
             ; add rsi, rdx
-            ; mov rdi, rbp => Frame[BYTE -1].vm
+            ; mov rdi, [BYTE frame_disp!(vm) + rbp]
             ; lea rdx, [ BYTE METER_SLOTS_OFFSET_FROM_RSP + rsp ]
-            ; mov rax, rbp => Frame[BYTE -1].memory_functions
+            ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; call rax
@@ -118,9 +118,9 @@ impl MemoryHelpers {
             ; mov rsi, Rq(dst)
             ; movsx rdi, WORD [RTEMP - 6]
             ; add rsi, rdi
-            ; mov rdi, rbp => Frame[BYTE -1].vm
+            ; mov rdi, [BYTE frame_disp!(vm) + rbp]
             ; lea rcx, [ BYTE METER_SLOTS_OFFSET_FROM_RSP + rsp ]
-            ; mov rax, rbp => Frame[BYTE -1].memory_functions
+            ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; call rax

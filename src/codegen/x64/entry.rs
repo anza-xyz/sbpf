@@ -154,11 +154,54 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
     finish_execution(vm, exit_code as i8, remaining, r0, last_pc);
 }
 
+/// The displacement [`Frame`]'s `field` from `rbp` base.
+///
+/// This will verify that the optimal type for displacement is used and that the displacement fits
+/// into the selected type. If fields were to be reordered such that any of the displacements would
+/// become invalid the compilation will fail.
+///
+/// # Examples
+///
+/// ```ignore
+/// x64asm!(out
+///     ; mov rax, [ BYTE frame_disp!(vm) + rbp ]
+///     ; mov rax, [ frame_disp!(DWORD vm) + rbp ]
+/// )
+/// ```
+macro_rules! frame_disp {
+    ($field:ident) => {
+        const {
+            use $crate::codegen::x64::entry::Frame;
+            let displacement = (std::mem::offset_of!(Frame, $field) as isize)
+                .wrapping_sub(std::mem::size_of::<Frame>() as isize);
+            assert!(
+                displacement >= i8::MIN as isize,
+                "the frame field is out of reach of a byte displacement"
+            );
+            displacement as i8
+        }
+    };
+    (DWORD $field:ident) => {
+        const {
+            use $crate::codegen::x64::entry::Frame;
+            let displacement = (std::mem::offset_of!(Frame, $field) as isize)
+                .wrapping_sub(std::mem::size_of::<Frame>() as isize);
+            assert!(
+                displacement < i8::MIN as isize,
+                "the frame field is within reach of a byte displacement, use `frame_disp!(field)`"
+            );
+            assert!(displacement >= i32::MIN as isize);
+            displacement as i32
+        }
+    };
+}
+pub(super) use frame_disp;
+
 /// The state of an execution.
 ///
 /// [`SupportingCode::entry_point`] copies it right below its frame pointer.
 ///
-/// These fields can be referred at any time in guest code with `rbp => Frame[BYTE -1].field`.
+/// These fields can be referred at any time in guest code with `[BYTE frame_disp!(field) + rbp]`.
 #[repr(C, align(16))]
 pub(super) struct Frame {
     /// The [`EbpfVm`].
@@ -201,19 +244,19 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
     // instruction to execute.
     let start = address(out, base, true);
     let after_dispatch = out.new_dynamic_label();
-    let frame_size = std::mem::size_of::<Frame>();
+    let frame_size = i32::try_from(std::mem::size_of::<Frame>()).unwrap();
     x64asm!(out
         ; push rbp
         ; mov rbp, rsp
-        ; sub rsp, BYTE i8::try_from(frame_size).unwrap()
+        ; sub rsp, frame_size
         ; push rcx
-        ; lea rdi, rbp => Frame[BYTE -1]
-        ; mov ecx, (frame_size / 8) as i32
+        ; lea rdi, [rbp + frame_size.wrapping_neg()]
+        ; mov ecx, frame_size / 8
         ; rep movsq // SYSV ABI: The direction flag is clear on function entry.
         // `exit` jumps to `after_dispatch` from whatever depth of internal calls it's at.
         ; lea rdi, [ => after_dispatch ]
-        ; mov rbp => Frame[BYTE -1].exit, rdi
-        ; mov rcx, rbp => Frame[BYTE -1].vm
+        ; mov [BYTE frame_disp!(exit) + rbp], rdi
+        ; mov rcx, [BYTE frame_disp!(vm) + rbp]
         ;; for reg in Reg::ALL { load_bpf_register(out, reg) }
         // Faster to pop+call than call a stack slot.
         ; pop rcx

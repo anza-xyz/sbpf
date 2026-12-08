@@ -642,7 +642,7 @@ pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEn
     x64asm!(out; jmp BYTE =>end);
 
     let invalid_call_target = out.offset();
-    x64asm!(out; mov RTEMP, rbp => Frame[BYTE -1].next_insn);
+    x64asm!(out; mov RTEMP, [BYTE frame_disp!(next_insn) + rbp]);
     #[cfg(feature = "tracer")]
     invoke_support(out, SupportingCode::get().trace);
 
@@ -717,7 +717,7 @@ pub(in crate::codegen) fn interpreter_dispatch(out: &mut InterpreterGenerator) {
     x64asm!(out
         ; cmp Rq(next_insn), RMETER
         ; jae ->sig_meter_exceeded
-        ; cmp Rq(next_insn), rbp => Frame[BYTE -1].text_section_limit
+        ; cmp Rq(next_insn), [BYTE frame_disp!(text_section_limit) + rbp]
         ; jae BYTE =>overrun
         ; movzx RTEMP, WORD [ BYTE to_last + RINSN ]
         ; shl RTEMP, InterpreterGenerator::STEP_SIZE_LOG2 as i8
@@ -767,7 +767,7 @@ pub(super) fn terminate<G: Generator + ?Sized>(out: &mut G, code: i8) {
     }
     x64asm!(out
         ; mov al, code
-        ; jmp QWORD rbp => Frame[BYTE -1].exit
+        ; jmp QWORD [BYTE frame_disp!(exit) + rbp]
     );
 }
 
