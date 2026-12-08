@@ -3,8 +3,8 @@
 use super::*;
 use crate::codegen::host::AccessSize;
 
-/// Where [`push_for_sysv64_call`] leaves the [`host::MeterSlots`] relative to `rsp`.
-const METER_SLOTS_OFFSET_FROM_RSP: i8 = (BPF_SYSV64_CLOBBERED.count_ones() * 8) as i8;
+/// Number of bytes [`push_for_sysv64_call`] pushes onto the stack.
+const SYSV64_STACK_ALLOCATION: i8 = (BPF_SYSV64_CLOBBERED.count_ones() * 8) as i8;
 
 /// The helpers for loads and stores.
 pub(in crate::codegen) struct MemoryHelpers {
@@ -80,7 +80,7 @@ impl MemoryHelpers {
             ; movsx rdx, WORD [RTEMP - 6]
             ; add rsi, rdx
             ; mov rdi, [BYTE frame_disp!(vm) + rbp]
-            ; lea rdx, [ BYTE METER_SLOTS_OFFSET_FROM_RSP + rsp ]
+            ; lea rdx, [ BYTE SYSV64_STACK_ALLOCATION + rsp ]
             ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
             ;; debug_assert_sysv64_call_stack_alignment(out)
@@ -119,7 +119,7 @@ impl MemoryHelpers {
             ; movsx rdi, WORD [RTEMP - 6]
             ; add rsi, rdi
             ; mov rdi, [BYTE frame_disp!(vm) + rbp]
-            ; lea rcx, [ BYTE METER_SLOTS_OFFSET_FROM_RSP + rsp ]
+            ; lea rcx, [ BYTE SYSV64_STACK_ALLOCATION + rsp ]
             ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
             ;; debug_assert_sysv64_call_stack_alignment(out)
