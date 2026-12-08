@@ -142,7 +142,7 @@ impl SupportingCode {
         let start = address(out, base, true);
         spill_for_sysv64_call(out);
         for reg in Reg::ALL {
-            if BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) == 0 {
+            if !is_clobbered_by_sysv64(reg) {
                 store_bpf_register(out, reg);
             }
         }
@@ -199,7 +199,7 @@ fn push_for_sysv64_call(out: &mut Asm) {
         ; push RMETER
     );
     for reg in Reg::ALL {
-        if BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0 {
+        if is_clobbered_by_sysv64(reg) {
             x64asm!(out; push Rq(reg));
         }
     }
@@ -210,7 +210,7 @@ fn push_for_sysv64_call(out: &mut Asm) {
 /// Undo [`push_for_sysv64_call`]. Does not touch the flags.
 fn pop_after_sysv64_call(out: &mut Asm) {
     for &reg in Reg::ALL.iter().rev() {
-        if BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0 {
+        if is_clobbered_by_sysv64(reg) {
             x64asm!(out; pop Rq(reg));
         }
     }
@@ -218,6 +218,11 @@ fn pop_after_sysv64_call(out: &mut Asm) {
         ; pop RMETER
         ; pop RTEMP
     );
+}
+
+/// Whether a `sysv64` call clobbers the hardware register backing BPF `reg`.
+fn is_clobbered_by_sysv64(reg: Reg) -> bool {
+    BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0
 }
 
 /// Like [`push_for_sysv64_call`], but spill the BPF registers into [`EbpfVm::registers`].
@@ -230,7 +235,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
         ; mov rax, [BYTE frame_disp!(vm) + rbp]
     );
     for reg in Reg::ALL {
-        if BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0 {
+        if is_clobbered_by_sysv64(reg) {
             store_bpf_register(out, reg);
         }
     }
@@ -242,7 +247,7 @@ fn reload_after_sysv64_call(out: &mut Asm) {
     // `RTEMP` is popped right after.
     x64asm!(out; mov rcx, [BYTE frame_disp!(vm) + rbp]);
     for reg in Reg::ALL {
-        if BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0 {
+        if is_clobbered_by_sysv64(reg) {
             load_bpf_register(out, reg);
         }
     }
