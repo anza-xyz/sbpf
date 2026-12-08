@@ -8,6 +8,13 @@ COMMIT=$(git rev-parse --short=10 HEAD)
 # Get the repository URL
 REPO_URL=$(git remote get-url origin 2>/dev/null || echo "https://github.com/anza-xyz/sbpf")
 
+LLVM_VERSION=$(rustc +nightly -vV | sed -n 's/^LLVM version: \([0-9]*\).*/\1/p')
+
+if [ -z "$LLVM_VERSION" ]; then
+    echo "Error: Could not determine the LLVM version of the nightly toolchain" >&2
+    exit 1
+fi
+
 # Get the list of fuzz targets
 FUZZ_TARGETS=$(cargo fuzz list 2>/dev/null)
 
@@ -93,7 +100,8 @@ for target in "${targets[@]}"; do
 							"binary_path_in_bundle": "$binary_path",
 							"coverage_binary_path_in_bundle": "$coverage_binary_path",
 							"sources_path_in_bundle": "./src/",
-							"sources_original_path": "$(pwd)"
+							"sources_original_path": "$(pwd)",
+							"llvm_version": "$LLVM_VERSION"
 						}
 					},
 					"architecture": {
