@@ -9,16 +9,23 @@ use std::{
 use crate::memory_region::{HostBuffer, HostMemoryObject};
 
 /// Scalar types, aka "plain old data"
-pub trait Pod: Copy {}
+pub trait Pod: Copy {
+    /// The low bits of `value`.
+    fn truncated_from(value: u64) -> Self;
+}
 
-impl Pod for u8 {}
-impl Pod for u16 {}
-impl Pod for u32 {}
-impl Pod for u64 {}
-impl Pod for i8 {}
-impl Pod for i16 {}
-impl Pod for i32 {}
-impl Pod for i64 {}
+macro_rules! pod {
+    ($($ty:ty),*) => {$(
+        impl Pod for $ty {
+            #[inline(always)]
+            fn truncated_from(value: u64) -> Self {
+                value as $ty
+            }
+        }
+    )*};
+}
+
+pod!(u8, u16, u32, u64, i8, i16, i32, i64);
 
 /// Provides u8 slices at a specified alignment
 #[derive(Debug, PartialEq, Eq)]
