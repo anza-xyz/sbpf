@@ -248,7 +248,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
     x64asm!(out
         ; push RTEMP
         ; push RMETER
-        ; mov rax, [BYTE frame_disp!(vm) + rbp]
+        ; mov rax, [DWORD frame_disp!(DWORD vm) + rbp]
     );
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
@@ -261,7 +261,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
 /// touch the flags or `rax`.
 fn reload_after_sysv64_call(out: &mut Asm) {
     // `RTEMP` is popped right after.
-    x64asm!(out; mov rcx, [BYTE frame_disp!(vm) + rbp]);
+    x64asm!(out; mov rcx, [DWORD frame_disp!(DWORD vm) + rbp]);
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
             load_bpf_register(out, reg);

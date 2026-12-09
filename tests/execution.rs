@@ -2020,53 +2020,6 @@ fn test_string_stack() {
 }
 
 #[test]
-fn test_err_stack_out_of_bound() {
-    let config = Config {
-        enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V4,
-        max_call_depth: 64,
-        ..Config::default()
-    };
-
-    // The stack goes from MM_STACK_START to MM_STACK_START + config.stack_size()
-
-    // Check that accessing MM_STACK_START - 1 fails
-    test_interpreter_and_jit_asm!(
-        "
-        stb [r10-0x1001], 0
-        exit",
-        config.clone(),
-        NO_INPUT,
-        TestContextObject::new(1),
-        ProgramResult::Err(EbpfError::StackAccessViolation(
-            AccessType::Store,
-            ebpf::MM_STACK_START - 1,
-            1,
-            0
-        )),
-    );
-
-    // Check that accessing MM_STACK_START + expected_stack_len fails
-    test_interpreter_and_jit_asm!(
-        "
-        mov r0, r10
-        mov r1, 63
-        lsh r1, 12
-        add r0, r1
-        stb [r0], 0
-        exit",
-        config.clone(),
-        NO_INPUT,
-        TestContextObject::new(5),
-        ProgramResult::Err(EbpfError::StackAccessViolation(
-            AccessType::Store,
-            ebpf::MM_STACK_START + config.stack_size() as u64,
-            1,
-            config.max_call_depth as i64
-        )),
-    );
-}
-
-#[test]
 fn test_dynamic_stack_frames() {
     // In SBPFv1 and v2 the stack is managed by bpf itself.
     for sbpf_version in [SBPFVersion::V1, SBPFVersion::V2] {
@@ -3954,30 +3907,6 @@ fn test_capped_after_callx() {
 // SBPFv0 only [DEPRECATED]
 
 #[test]
-fn test_err_fixed_stack_out_of_bound() {
-    let config = Config {
-        enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V0,
-        max_call_depth: 3,
-        ..Config::default()
-    };
-    test_interpreter_and_jit_asm!(
-        "
-        add64 r10, 0
-        stb [r10-0x4000], 0
-        exit",
-        config,
-        NO_INPUT,
-        TestContextObject::new(2),
-        ProgramResult::Err(EbpfError::AccessViolation(
-            AccessType::Store,
-            0x1FFFFD000,
-            1,
-            "unallocated"
-        )),
-    );
-}
-
-#[test]
 fn test_execution_overrun() {
     let config = Config {
         enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V0,
@@ -4986,5 +4915,421 @@ fn test_err_callx_oob_and_call_depth_exceeded() {
             TestContextObject::new(4),
             ProgramResult::Err(EbpfError::CallDepthExceeded),
         );
+    }
+}
+
+fn fast_stack_configs() -> Vec<Config> {
+    let mut configs = Vec::new();
+    for sbpf_version in [SBPFVersion::V0, SBPFVersion::V3, SBPFVersion::V4]
+        .iter()
+        .copied()
+    {
+        for (max_call_depth, stack_frame_size) in [
+            (8, 4096),
+            (9, 4096),
+            (17, 4096),
+            (64, 4096),
+            (16, 3000),
+            (24, 3000),
+            (14, 5000),
+            (2, 4096),
+        ]
+        .iter()
+        .copied()
+        {
+            configs.push(Config {
+                enabled_sbpf_versions: sbpf_version..=sbpf_version,
+                max_call_depth,
+                stack_frame_size,
+                ..Config::default()
+            });
+        }
+    }
+    configs
+}
+
+/// The error for an out of bounds stack access at `addr`.
+fn stack_fault(config: &Config, access: AccessType, addr: u64, len: u64) -> EbpfError {
+    let index = (addr as i64 - ebpf::MM_STACK_START as i64) / config.stack_frame_size as i64;
+    if (-1..=config.max_call_depth as i64).contains(&index) {
+        EbpfError::StackAccessViolation(access, addr, len, index)
+    } else {
+        EbpfError::AccessViolation(access, addr, len, "unallocated")
+    }
+}
+
+fn stack_end(config: &Config) -> u64 {
+    ebpf::MM_STACK_START + config.stack_size() as u64
+}
+
+const STACK_ACCESS_SIZES: [(&str, &str, &str, u64); 4] = [
+    ("ldxb", "stb", "stxb", 1),
+    ("ldxh", "sth", "stxh", 2),
+    ("ldxw", "stw", "stxw", 4),
+    ("ldxdw", "stdw", "stxdw", 8),
+];
+
+#[test]
+fn test_fast_stack_load_below_bottom() {
+    for config in fast_stack_configs() {
+        let frame = config.stack_frame_size as u64;
+        let s = ebpf::MM_STACK_START;
+        for (insn, _, _, len) in STACK_ACCESS_SIZES.iter().copied() {
+            // The bottom of the stack from the first frame, and one byte below it.
+            test_interpreter_and_jit_asm!(
+                &format!(
+                    "
+                    stdw [r10-{frame}], -1
+                    {insn} r0, [r10-{frame}]
+                    {insn} r5, [r10-{}]
+                    exit",
+                    frame + 1
+                ),
+                config.clone(),
+                NO_INPUT,
+                TestContextObject::new(3),
+                ProgramResult::Err(stack_fault(&config, AccessType::Load, s - 1, len)),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_fast_stack_load_most_negative_offset() {
+    for config in fast_stack_configs() {
+        let frame = config.stack_frame_size as u64;
+        let s = ebpf::MM_STACK_START;
+        for (insn, _, _, len) in STACK_ACCESS_SIZES.iter().copied() {
+            // The most negative offset from the first frame.
+            test_interpreter_and_jit_asm!(
+                &format!("{insn} r3, [r10-0x8000]\nexit"),
+                config.clone(),
+                NO_INPUT,
+                TestContextObject::new(1),
+                ProgramResult::Err(stack_fault(
+                    &config,
+                    AccessType::Load,
+                    s + frame - 0x8000,
+                    len
+                )),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_fast_stack_load_most_positive_offset() {
+    for config in fast_stack_configs() {
+        let frame = config.stack_frame_size as u64;
+        let stack_end = stack_end(&config);
+        let addr = ebpf::MM_STACK_START + frame + 0x7fff;
+        for (insn, _, _, len) in STACK_ACCESS_SIZES.iter().copied() {
+            // The most positive offset from the first frame.
+            test_interpreter_and_jit_asm!(
+                &format!(
+                    "
+                    mov r7, 1
+                    {insn} r7, [r10+0x7fff]
+                    mov r0, r7
+                    exit"
+                ),
+                config.clone(),
+                NO_INPUT,
+                TestContextObject::new(if addr + len <= stack_end { 4 } else { 2 }),
+                if addr + len <= stack_end {
+                    ProgramResult::Ok(0)
+                } else {
+                    ProgramResult::Err(stack_fault(&config, AccessType::Load, addr, len))
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn test_fast_stack_store_out_of_bounds() {
+    for config in fast_stack_configs() {
+        let frame = config.stack_frame_size as u64;
+        let s = ebpf::MM_STACK_START;
+        for (_, st, _, len) in STACK_ACCESS_SIZES.iter().copied() {
+            // One byte below the stack, a frame below it, and the most negative offset, from the
+            // first frame.
+            for off in [frame + 1, 2 * frame, 0x8000].iter().copied() {
+                test_interpreter_and_jit_asm!(
+                    &format!("{st} [r10-{off}], 1\nexit"),
+                    config.clone(),
+                    NO_INPUT,
+                    TestContextObject::new(1),
+                    ProgramResult::Err(stack_fault(
+                        &config,
+                        AccessType::Store,
+                        s + frame - off,
+                        len
+                    )),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_fast_stack_store_most_positive_offset() {
+    for config in fast_stack_configs() {
+        let frame = config.stack_frame_size as u64;
+        let stack_end = stack_end(&config);
+        let addr = ebpf::MM_STACK_START + frame + 0x7fff;
+        for (insn, _, stx, len) in STACK_ACCESS_SIZES.iter().copied() {
+            // Store at the most positive offset from the first frame, and read it back through
+            // another register.
+            test_interpreter_and_jit_asm!(
+                &format!(
+                    "
+                    mov r2, r10
+                    mov r7, 0x5a
+                    {stx} [r10+0x7fff], r7
+                    {insn} r0, [r2+0x7fff]
+                    exit"
+                ),
+                config.clone(),
+                NO_INPUT,
+                TestContextObject::new(if addr + len <= stack_end { 5 } else { 3 }),
+                if addr + len <= stack_end {
+                    ProgramResult::Ok(0x5a)
+                } else {
+                    ProgramResult::Err(stack_fault(&config, AccessType::Store, addr, len))
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn test_fast_stack_load_zero_extension() {
+    for config in fast_stack_configs() {
+        test_interpreter_and_jit_asm!(
+            "
+            stdw [r10-8], -1
+            ldxb r1, [r10-8]
+            ldxh r2, [r10-8]
+            ldxw r3, [r10-8]
+            ldxdw r4, [r10-8]
+            mov r0, r1
+            add r0, r2
+            add r0, r3
+            add r0, r4
+            exit",
+            config.clone(),
+            NO_INPUT,
+            TestContextObject::new(10),
+            ProgramResult::Ok(
+                0xffu64
+                    .wrapping_add(0xffff)
+                    .wrapping_add(0xffff_ffff)
+                    .wrapping_add(u64::MAX)
+            ),
+        );
+    }
+}
+
+/// Recurse to the maximum depth, with every frame storing its distance from the deepest one at -8.
+/// Then runs `leaf` in the deepest frame, then `after` in the first frame once returned to it.
+fn recurse_to_max_depth(config: &Config, leaf: &str, after: &str) -> String {
+    format!(
+        "
+        mov r1, {}
+        stxdw [r10-8], r1
+        sub r1, 1
+        call function_foo
+        {after}
+        exit
+        function_foo:
+        stxdw [r10-8], r1
+        jeq r1, 0, leaf
+        sub r1, 1
+        call function_foo
+        exit
+        leaf:
+        {leaf}
+        exit",
+        config.max_call_depth - 1
+    )
+}
+
+/// The CUs used by `recurse_to_max_depth` before `leaf`.
+fn recurse_to_max_depth_insns(config: &Config) -> u64 {
+    (config.max_call_depth as u64 - 1) * 4 + 2
+}
+
+#[test]
+fn test_fast_stack_access_after_return_from_max_depth() {
+    for config in fast_stack_configs() {
+        let frame = config.stack_frame_size as u64;
+        let depth = config.max_call_depth as u64;
+        test_interpreter_and_jit_asm!(
+            &recurse_to_max_depth(
+                &config,
+                "",
+                &format!(
+                    "
+                    ldxdw r0, [r10-8]
+                    ldxdw r2, [r10+{}]
+                    add r0, r2
+                    stdw [r10-16], 0x11
+                    ldxdw r2, [r10-16]
+                    add r0, r2",
+                    frame - 8
+                )
+            ),
+            config.clone(),
+            NO_INPUT,
+            TestContextObject::new(recurse_to_max_depth_insns(&config) + depth + 6),
+            ProgramResult::Ok((depth - 1) + (depth - 2) + 0x11),
+        );
+    }
+}
+
+/// What should a load at `r10+off` in the deepest frame of `recurse_to_max_depth` see.
+fn load_at_max_depth(config: &Config, off: i64, len: u64) -> Result<u64, EbpfError> {
+    let s = ebpf::MM_STACK_START;
+    let frame = config.stack_frame_size as u64;
+    let stack_end = stack_end(config);
+    let addr = (stack_end as i64).wrapping_add(off) as u64;
+    if addr < s || addr + len > stack_end {
+        return Err(stack_fault(config, AccessType::Load, addr, len));
+    }
+    let mut stack = vec![0u8; (stack_end - s) as usize];
+    for k in 0..config.max_call_depth as u64 {
+        let at = (stack_end - s - 8 - k * frame) as usize;
+        stack[at..at + 8].copy_from_slice(&k.to_le_bytes());
+    }
+    let at = (addr - s) as usize;
+    let mut bytes = [0u8; 8];
+    bytes[..len as usize].copy_from_slice(&stack[at..at + len as usize]);
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// The `r10` offsets to access in the deepest frame of `recurse_to_max_depth`.
+fn offsets_at_max_depth(config: &Config) -> Vec<i64> {
+    let frame = config.stack_frame_size as u64;
+    let mut offsets = Vec::new();
+    for k in 0..config.max_call_depth as u64 {
+        for delta in [4, 8, 12, 16].iter().copied() {
+            let off = k * frame + delta;
+            if off <= 0x8000 {
+                offsets.push(-(off as i64));
+            }
+        }
+    }
+    offsets.extend(
+        [-0x8000, -0x7ff9, -1, -2, -4, -7, 0, 1, 0x7fff]
+            .iter()
+            .copied(),
+    );
+    offsets
+}
+
+#[test]
+fn test_fast_stack_load_at_max_depth() {
+    for config in fast_stack_configs() {
+        let depth = config.max_call_depth as u64;
+        let calls = recurse_to_max_depth_insns(&config);
+        for off in offsets_at_max_depth(&config) {
+            for (insn, _, _, len) in STACK_ACCESS_SIZES.iter().copied() {
+                let count = calls
+                    + if load_at_max_depth(&config, off, len).is_ok() {
+                        1 + depth
+                    } else {
+                        1
+                    };
+                let result = || match load_at_max_depth(&config, off, len) {
+                    Ok(value) => ProgramResult::Ok(value),
+                    Err(error) => ProgramResult::Err(error),
+                };
+                test_interpreter_and_jit_asm!(
+                    &recurse_to_max_depth(&config, &format!("{insn} r0, [r10{off:+}]"), ""),
+                    config.clone(),
+                    NO_INPUT,
+                    TestContextObject::new(count),
+                    result(),
+                );
+                // Consistency check with another register.
+                test_interpreter_and_jit_asm!(
+                    &recurse_to_max_depth(
+                        &config,
+                        &format!("mov r2, r10\n{insn} r0, [r2{off:+}]"),
+                        ""
+                    ),
+                    config.clone(),
+                    NO_INPUT,
+                    TestContextObject::new(count + 1),
+                    result(),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_fast_stack_store_at_max_depth() {
+    for config in fast_stack_configs() {
+        let depth = config.max_call_depth as u64;
+        let calls = recurse_to_max_depth_insns(&config);
+        let stack_end = stack_end(&config);
+        for off in offsets_at_max_depth(&config) {
+            for (insn, st, stx, len) in STACK_ACCESS_SIZES.iter().copied() {
+                let in_bounds = load_at_max_depth(&config, off, len).is_ok();
+                let count = calls + if in_bounds { 3 + depth } else { 2 };
+                let result = || {
+                    if in_bounds {
+                        ProgramResult::Ok(u64::MAX >> (64 - 8 * len))
+                    } else {
+                        ProgramResult::Err(stack_fault(
+                            &config,
+                            AccessType::Store,
+                            (stack_end as i64).wrapping_add(off) as u64,
+                            len,
+                        ))
+                    }
+                };
+                // Store an immediate, and read it back through another register.
+                test_interpreter_and_jit_asm!(
+                    &recurse_to_max_depth(
+                        &config,
+                        &format!("mov r2, r10\n{st} [r10{off:+}], -1\n{insn} r0, [r2{off:+}]"),
+                        "",
+                    ),
+                    config.clone(),
+                    NO_INPUT,
+                    TestContextObject::new(count),
+                    result(),
+                );
+                // Store a register, and read it back through another register.
+                test_interpreter_and_jit_asm!(
+                    &recurse_to_max_depth(
+                        &config,
+                        &format!(
+                            "mov r2, r10\nmov r3, -1\n{stx} [r10{off:+}], r3\n{insn} r0, [r2{off:+}]"
+                        ),
+                        "",
+                    ),
+                    config.clone(),
+                    NO_INPUT,
+                    TestContextObject::new(count + 1),
+                    result(),
+                );
+                // Consistency check with another register, the other way around.
+                test_interpreter_and_jit_asm!(
+                    &recurse_to_max_depth(
+                        &config,
+                        &format!("mov r2, r10\n{st} [r2{off:+}], -1\n{insn} r0, [r10{off:+}]"),
+                        "",
+                    ),
+                    config.clone(),
+                    NO_INPUT,
+                    TestContextObject::new(count),
+                    result(),
+                );
+            }
+        }
     }
 }

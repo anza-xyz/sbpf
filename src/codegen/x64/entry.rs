@@ -7,8 +7,8 @@ use crate::codegen::{finish_execution, initial_meter};
 use crate::ebpf;
 use crate::elf::Executable;
 use crate::memory_region::MemoryMapping;
-use crate::program::JitProgram;
-use crate::vm::{ContextObject, EbpfVm};
+use crate::program::{JitProgram, SBPFVersion};
+use crate::vm::{Config, ContextObject, EbpfVm};
 use dynasmrt::{DynasmApi, DynasmLabelApi};
 use std::convert::TryFrom;
 use std::num::NonZeroU64;
@@ -61,6 +61,12 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
     } else {
         stack_frame_size as u64
     };
+    let FastStackAccess {
+        check: stack_check,
+        base: stack_base,
+        k: stack_check_k,
+        switch: stack_check_switch,
+    } = fast_stack_access(vm, config, version);
     let mut frame = Frame {
         vm: std::ptr::from_mut(vm).cast(),
         memory: vm.memory_mapping.as_ptr(),
@@ -79,6 +85,10 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         function_registry: std::ptr::from_ref(executable.get_function_registry()).cast(),
         calls_remaining: max_call_depth as u64,
         stack_frame_bump,
+        stack_check,
+        stack_base,
+        stack_check_k,
+        stack_check_switch,
     };
     let exit_code: u64;
     let last_pc_address: u64;
@@ -156,6 +166,99 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
     finish_execution(vm, exit_code as i8, remaining, r0, last_pc);
 }
 
+/// Reach of the 16-bit offsets in `r10`-relative accesses.
+const STACK_ACCESS_REACH: u64 = i16::MIN.unsigned_abs() as u64;
+
+/// The data needed for fast `r10`-relative stack accesses.
+///
+/// The approach used here depends on the stack being longer than twice `STACK_ACCESS_REACH` (plus 7
+/// for the width of an access of up to 8 bytes). Because of this property each access has to test
+/// at most one boundary:
+///
+/// * If `r10 ± STACK_ACCESS_REACH` cannot go past either end of the stack region, no check is
+///   necessary;
+/// * If `r10 - STACK_ACCESS_REACH` can go past the start of the stack region, only the start needs
+///   to be checked (low mode);
+/// * If `r10 + STACK_ACCESS_REACH` can go past the end of the stack region, only the end needs to
+///   be checked (high mode).
+///
+/// Which of the three cases above applies can be determined at the time when `r10` changes, which
+/// is a much rarer operation compared to stack accesses.
+///
+/// We construct and maintain some shadow state: `check` such that `sign(off + check) = 0`
+/// indicates an in-bounds access, and `base` such that `base + off + check` is then the host
+/// address of `r10 + off`.
+struct FastStackAccess {
+    /// The value checked and added to the offset, see above. Calls move it along with `r10`. If the
+    /// stack region is not suitable for this scheme, it keeps the sign bit set for every access at
+    /// every call depth, so that all of them take the slow path.
+    check: u64,
+    /// The host address the checked offset is relative to.
+    base: u64,
+    /// How much `check` and `base` change by when switching from the low mode to the high mode,
+    /// or 0 if disabled.
+    k: u64,
+    /// The lowest offset of `r10` into the stack region in the high mode. The `check` of the high
+    /// mode is then at least `switch + k`.
+    switch: u64,
+}
+
+/// [`FastStackAccess`] at the start of an execution.
+fn fast_stack_access<C: ContextObject>(
+    vm: &mut EbpfVm<C>,
+    config: &Config,
+    version: SBPFVersion,
+) -> FastStackAccess {
+    const DISABLED: FastStackAccess = FastStackAccess {
+        check: (1 << 63) + STACK_ACCESS_REACH,
+        base: 0,
+        k: 0,
+        switch: 0,
+    };
+    if version.manual_stack_frame_bump() {
+        return DISABLED;
+    }
+    // Calls move `check` up by a stack frame each, and for `DISABLED` the limits for call count
+    // must be within range of the fast stack access checks.
+    let frames = (config.max_call_depth.saturating_sub(1) as u64)
+        .checked_mul(config.stack_frame_size as u64);
+    assert!(
+        frames.is_some_and(|frames| frames <= (1 << 63) - 2 * STACK_ACCESS_REACH),
+        "the stack frames are too large"
+    );
+    let r10 = vm.registers[ebpf::FRAME_PTR_REG];
+    let Some((_, region)) = vm.memory().find_region(ebpf::MM_STACK_START) else {
+        return DISABLED;
+    };
+    let range = region.vm_addr_range();
+    let len = region.len() as u64;
+    let deepest = frames.and_then(|frames| r10.checked_add(frames));
+    // `r10` is in the stack region at every call depth, and `switch >= STACK_ACCESS_REACH`.
+    if !region.host_buffer().is_mutable()
+        || len < 2 * STACK_ACCESS_REACH + 7
+        || r10 < range.start
+        || deepest.is_none_or(|deepest| deepest > range.end)
+    {
+        return DISABLED;
+    }
+    let host = region.host_buffer().ptr_mut().expose_provenance() as u64;
+    let lim = len.wrapping_sub(7);
+    let k = (1u64 << 63).wrapping_sub(lim);
+    let switch = lim.wrapping_sub(STACK_ACCESS_REACH).wrapping_add(1);
+    let offset = r10.wrapping_sub(range.start);
+    let (check, base) = if offset < switch {
+        (offset, host)
+    } else {
+        (offset.wrapping_add(k), host.wrapping_sub(k))
+    };
+    FastStackAccess {
+        check,
+        base,
+        k,
+        switch,
+    }
+}
+
 /// The displacement [`Frame`]'s `field` from `rbp` base.
 ///
 /// This will verify that the optimal type for displacement is used and that the displacement fits
@@ -166,7 +269,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
 ///
 /// ```ignore
 /// x64asm!(out
-///     ; mov rax, [ BYTE frame_disp!(vm) + rbp ]
+///     ; mov rax, [ BYTE frame_disp!(exit) + rbp ]
 ///     ; mov rax, [ frame_disp!(DWORD vm) + rbp ]
 /// )
 /// ```
@@ -203,9 +306,14 @@ pub(super) use frame_disp;
 ///
 /// [`SupportingCode::entry_point`] copies it right below its frame pointer.
 ///
-/// These fields can be referred at any time in guest code with `[BYTE frame_disp!(field) + rbp]`.
+/// These fields can be referred at any time in guest code with `[BYTE frame_disp!(field) + rbp]` or
+/// `[frame_disp!(DWORD field) + rbp]` depending on the field offset.
 #[repr(C, align(16))]
 pub(super) struct Frame {
+    /// See [`FastStackAccess::k`].
+    pub(super) stack_check_k: u64,
+    /// See [`FastStackAccess::switch`].
+    pub(super) stack_check_switch: u64,
     /// The [`EbpfVm`].
     pub(super) vm: *mut u8,
     /// An inline copy of [`EbpfVm::memory_mapping`].
@@ -240,6 +348,12 @@ pub(super) struct Frame {
     pub(super) calls_remaining: u64,
     /// How much a call moves the frame pointer by.
     pub(super) stack_frame_bump: u64,
+    /// An access of up to 8 bytes at `r10 + off` is done directly at
+    /// `stack_base + off + stack_check` if `off + stack_check` is below `2^63`. Moves along with
+    /// `r10`, see [`FastStackAccess`].
+    pub(super) stack_check: u64,
+    /// The host address that `off + stack_check` is relative to, see [`FastStackAccess::base`].
+    pub(super) stack_base: u64,
 }
 
 /// The guest-side part of starting the execution of the guest code.
@@ -263,7 +377,7 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
         // `exit` jumps to `after_dispatch` from whatever depth of internal calls it's at.
         ; lea rdi, [ => after_dispatch ]
         ; mov [BYTE frame_disp!(exit) + rbp], rdi
-        ; mov rcx, [BYTE frame_disp!(vm) + rbp]
+        ; mov rcx, [DWORD frame_disp!(DWORD vm) + rbp]
         ;; for reg in Reg::ALL { load_bpf_register(out, reg) }
         // Faster to pop+call than call a stack slot.
         ; pop rcx
