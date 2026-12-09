@@ -1,7 +1,7 @@
 //! Debugging aids for the code that `codegen` generates.
 //!
 //! There are two gates that need to be enabled before the debugging aids are enabled: the
-//! `codegen-debug` compile-time feature must be enabled and the `SBPF_DEBUG_*` environment must be
+//! `runtime-dev` compile-time feature must be enabled and the `SBPF_DEV_*` environment must be
 //! setup such that the check can run.
 //!
 //! See [`Options`] for the list of debug checks that are available.
@@ -9,14 +9,14 @@
 /// Which of the debugging aids are on, see the module documentation.
 #[derive(Clone, Debug)]
 pub(in crate::codegen) struct Options {
-    /// `SBPF_DEBUG_STACK_CHECKS`.
+    /// `SBPF_DEV_STACK_CHECKS`.
     pub(in crate::codegen) stack_checks: bool,
 }
 
 /// The `Options` of the process, read from the environment once, before anything is generated.
 pub(in crate::codegen) fn options() -> &'static Options {
     static OPTIONS: std::sync::LazyLock<Options> = std::sync::LazyLock::new(|| Options {
-        stack_checks: cfg!(feature = "codegen-debug") && env_flag("SBPF_DEBUG_STACK_CHECKS", true),
+        stack_checks: cfg!(feature = "runtime-dev") && env_flag("SBPF_DEV_STACK_CHECKS", true),
     });
     &OPTIONS
 }
