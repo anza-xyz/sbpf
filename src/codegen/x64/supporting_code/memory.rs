@@ -73,10 +73,33 @@ impl MemoryHelpers {
         failed: DynamicLabel,
     ) -> u32 {
         let start = address(out, base, true);
+        let slow = out.new_dynamic_label();
+        let first_attempt = size.load_first_attempt() as usize as i64;
         let offset = i8::try_from(size.load_offset()).unwrap();
         push_for_sysv64_call(out);
         x64asm!(out
             ; mov rsi, Rq(src)
+            ; movsx rdx, WORD [RTEMP - 6]
+            ; add rsi, rdx
+            ; mov rdi, [BYTE frame_disp!(memory) + rbp]
+            ; mov rax, QWORD first_attempt
+            ;; debug_assert_sysv64_call_stack_alignment(out)
+            ; call rax
+            ; cmp dl, HostCallStatus::Ok as i8
+            ; jne =>slow
+            ;; pop_after_sysv64_call(out)
+            // SUBTLE: `dst` may be one of the popped registers above, so moving the result of load
+            // into `dst` must come after.
+            ; mov Rq(dst), rax
+            ; ret
+
+            ; =>slow
+            ; mov RTEMP, [ BYTE SYSV64_STACK_ALLOCATION + 8 + rsp ]
+            ;;  if is_clobbered_by_sysv64(src) {
+                    reload_pushed_for_sysv64_call(out, RSI, src)
+                } else {
+                    x64asm!(out; mov rsi, Rq(src))
+                }
             ; movsx rdx, WORD [RTEMP - 6]
             ; add rsi, rdx
             ; mov rdi, [BYTE frame_disp!(vm) + rbp]
@@ -87,8 +110,7 @@ impl MemoryHelpers {
             ; call rax
             ; cmp dl, HostCallStatus::Ok as i8
             ;; pop_after_sysv64_call(out)
-            // SUBTLE: `dst` may be one of the popped registers above, so moving the result of load
-            // into `dst` must come after.
+            // SUBTLE: same as on the fast path.
             ; mov Rq(dst), rax
             ; jne =>failed
             ; ret
@@ -107,6 +129,8 @@ impl MemoryHelpers {
         failed: DynamicLabel,
     ) -> u32 {
         let start = address(out, base, true);
+        let slow = out.new_dynamic_label();
+        let first_attempt = size.store_first_attempt() as usize as i64;
         let offset = i8::try_from(size.store_offset()).unwrap();
         push_for_sysv64_call(out);
         // SUBTLE: `rsi` may be `src`, but is also the argument we pass to the sysv64 function.
@@ -118,13 +142,36 @@ impl MemoryHelpers {
             ; mov rsi, Rq(dst)
             ; movsx rdi, WORD [RTEMP - 6]
             ; add rsi, rdi
+            ; mov rdi, [BYTE frame_disp!(memory) + rbp]
+            ; mov rax, QWORD first_attempt
+            ;; debug_assert_sysv64_call_stack_alignment(out)
+            ; call rax
+            ; test al, al
+            ; jz =>slow
+            ;; pop_after_sysv64_call(out)
+            ; ret
+
+            ; =>slow
+            ; mov RTEMP, [ BYTE SYSV64_STACK_ALLOCATION + 8 + rsp ]
+            ;;  match src {
+                    Some(src) if is_clobbered_by_sysv64(src) => reload_pushed_for_sysv64_call(out, RDX, src),
+                    Some(src) => x64asm!(out; mov rdx, Rq(src)),
+                    None => x64asm!(out; movsxd rdx, DWORD [RTEMP - 4]),
+                }
+            ;;  if is_clobbered_by_sysv64(dst) {
+                    reload_pushed_for_sysv64_call(out, RSI, dst)
+                } else {
+                    x64asm!(out; mov rsi, Rq(dst))
+                }
+            ; movsx rdi, WORD [RTEMP - 6]
+            ; add rsi, rdi
             ; mov rdi, [BYTE frame_disp!(vm) + rbp]
             ; lea rcx, [ BYTE SYSV64_STACK_ALLOCATION + rsp ]
             ; mov rax, [BYTE frame_disp!(memory_functions) + rbp]
             ; mov rax, [ BYTE offset + rax ]
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; call rax
-            ; cmp dl, HostCallStatus::Ok as i8
+            ; cmp al, HostCallStatus::Ok as i8
             ;; pop_after_sysv64_call(out)
             ; jne =>failed
             ; ret

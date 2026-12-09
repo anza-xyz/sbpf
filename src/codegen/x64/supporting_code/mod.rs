@@ -225,6 +225,22 @@ fn is_clobbered_by_sysv64(reg: Reg) -> bool {
     BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0
 }
 
+/// Reload `reg` into `to` from stack slots spilled by [`push_for_sysv64_call`].
+///
+/// Stack pointer must be exactly as it was left by a preceding `push_for_sysv64_call`.
+/// This function can only operate on registers that are clobbered by sysv64 ABI.
+fn reload_pushed_for_sysv64_call(out: &mut Asm, to: u8, reg: Reg) {
+    assert!(is_clobbered_by_sysv64(reg));
+    let pushed_after = Reg::ALL
+        .iter()
+        // pushes are in order, offset from rsp has to be determined in reverse.
+        .rev()
+        .take_while(|&&r| r != reg)
+        .filter(|&&r| is_clobbered_by_sysv64(r));
+    let slot = i8::try_from(pushed_after.count().checked_mul(8).unwrap()).unwrap();
+    x64asm!(out; mov Rq(to), [BYTE slot + rsp]);
+}
+
 /// Like [`push_for_sysv64_call`], but spill the BPF registers into [`EbpfVm::registers`].
 ///
 /// Leaves the `EbpfVm` in `rax`.

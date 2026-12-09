@@ -5,6 +5,7 @@ use super::generate::Reg;
 use crate::aligned_memory::Pod;
 use crate::ebpf;
 use crate::error::{EbpfError, ProgramResult};
+use crate::memory_region::MemoryMapping;
 use crate::program::{BuiltinFunction, FunctionRegistry, SBPFVersion};
 use crate::vm::{ContextObject, EbpfVm};
 
@@ -195,31 +196,67 @@ impl AccessSize {
         std::mem::offset_of!(MemoryFunctions<DummyContextObject>, store)
             .wrapping_add((self as usize).wrapping_mul(8))
     }
+
+    /// The first attempt of a load of this size.
+    pub(super) fn load_first_attempt(
+        self,
+    ) -> host_abi!(fn(&mut MemoryMapping, u64) -> HostCallResult) {
+        host_abi! {
+            fn load<T: Pod + Into<u64>>(memory: &mut MemoryMapping, vm_addr: u64) -> HostCallResult {
+                match memory.load_first_attempt::<T>(vm_addr) {
+                    Some(value) => HostCallResult::ok(value),
+                    None => HostCallResult::failed(),
+                }
+            }
+        }
+        match self {
+            Self::B => load::<u8>,
+            Self::H => load::<u16>,
+            Self::W => load::<u32>,
+            Self::DW => load::<u64>,
+        }
+    }
+
+    /// The first attempt of a store of this size.
+    pub(super) fn store_first_attempt(self) -> host_abi!(fn(&mut MemoryMapping, u64, u64) -> bool) {
+        host_abi! {
+            fn store<T: Pod>(memory: &mut MemoryMapping, vm_addr: u64, value: u64) -> bool {
+                memory.store_first_attempt::<T>(T::truncated_from(value), vm_addr)
+            }
+        }
+        match self {
+            Self::B => store::<u8>,
+            Self::H => store::<u16>,
+            Self::W => store::<u32>,
+            Self::DW => store::<u64>,
+        }
+    }
 }
 
 type DummyContextObject = crate::static_analysis::DummyContextObject;
 
-/// The functions for loads and stores, which depend on the [`ContextObject`] through the access
-/// violation handler.
+/// The second attempts of the loads and stores, for when the first one (see
+/// [`AccessSize::load_first_attempt`]) fails, as the access violation handler depends on the
+/// [`ContextObject`].
 #[repr(C)]
 pub(super) struct MemoryFunctions<C: ContextObject> {
     load: [host_abi!(fn(&mut EbpfVm<C>, u64, &mut MeterSlots) -> HostCallResult); 4],
-    store: [host_abi!(fn(&mut EbpfVm<C>, u64, u64, &mut MeterSlots) -> HostCallResult); 4],
+    store: [host_abi!(fn(&mut EbpfVm<C>, u64, u64, &mut MeterSlots) -> HostCallStatus); 4],
 }
 
 impl<C: ContextObject> MemoryFunctions<C> {
     const FUNCTIONS: Self = Self {
         load: [
-            load::<u8, C>,
-            load::<u16, C>,
-            load::<u32, C>,
-            load::<u64, C>,
+            load_slow::<u8, C>,
+            load_slow::<u16, C>,
+            load_slow::<u32, C>,
+            load_slow::<u64, C>,
         ],
         store: [
-            store::<u8, C>,
-            store::<u16, C>,
-            store::<u32, C>,
-            store::<u64, C>,
+            store_slow::<u8, C>,
+            store_slow::<u16, C>,
+            store_slow::<u32, C>,
+            store_slow::<u64, C>,
         ],
     };
 
@@ -264,14 +301,12 @@ impl MeterSlots {
 }
 
 host_abi! {
-    fn load<T: Pod + Into<u64>, C: ContextObject>(
+    /// The load for when [`AccessSize::load_first_attempt`] failed.
+    fn load_slow<T: Pod + Into<u64>, C: ContextObject>(
         vm: &mut EbpfVm<C>,
         vm_addr: u64,
         meter: &mut MeterSlots,
     ) -> HostCallResult {
-        if let Some(value) = vm.memory().load_first_attempt::<T>(vm_addr) {
-            return HostCallResult::ok(value);
-        }
         // The access violation handler may consume from the budget, so the VM needs to know how
         // much of it has been used up so far.
         if !meter.hand_over_to_vm(vm) {
@@ -287,23 +322,22 @@ host_abi! {
 }
 
 host_abi! {
-    fn store<T: Pod, C: ContextObject>(
+    /// The store for when [`AccessSize::store_first_attempt`] failed.
+    ///
+    /// Returns just the status, as there is no result.
+    fn store_slow<T: Pod, C: ContextObject>(
         vm: &mut EbpfVm<C>,
         vm_addr: u64,
         value: u64,
         meter: &mut MeterSlots,
-    ) -> HostCallResult {
-        let value = T::truncated_from(value);
-        if vm.memory().store_first_attempt::<T>(value, vm_addr) {
-            return HostCallResult::ok(0);
-        }
+    ) -> HostCallStatus {
         if !meter.hand_over_to_vm(vm) {
-            return HostCallResult::failed();
+            return HostCallStatus::Failed;
         }
         let encrypted_vm = vm.encrypted_host_address();
         vm.memory()
-            .store_second_attempt::<T, C>(value, vm_addr, encrypted_vm);
+            .store_second_attempt::<T, C>(T::truncated_from(value), vm_addr, encrypted_vm);
         meter.take_back_from_vm(vm);
-        HostCallResult::of_program_result(vm)
+        HostCallResult::of_program_result(vm).status
     }
 }
