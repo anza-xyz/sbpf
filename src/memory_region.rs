@@ -166,7 +166,7 @@ impl HostBuffer {
     /// Subslice this host buffer with the provided range.
     #[inline]
     pub fn get(self, range: std::ops::Range<usize>) -> Option<Self> {
-        if range.end > self.len() {
+        if range.start > range.end || range.end > self.len() {
             return None;
         }
         let new_len = range.len();
@@ -2248,5 +2248,36 @@ mod test {
             mapping.initialize().unwrap();
             assert!(can_read(&mapping, 2 * MM_REGION_SIZE));
         }
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn test_host_buffer_get_bounds() {
+        let empty = MemoryRegion::new_empty(0).host_buffer();
+        assert_eq!(empty.get(0..0), Some(empty));
+        assert_eq!(empty.get(1..0), None);
+        assert_eq!(empty.get(usize::MAX..0), None);
+        assert_eq!(empty.get(0..1), None);
+
+        let mut data = [1u8, 2, 3, 4];
+        let immut = MemoryRegion::new(&raw const data[..], 0).host_buffer();
+        assert_eq!(immut.get(3..1), None);
+        assert_eq!(immut.get(usize::MAX..0), None);
+        assert_eq!(immut.get(0..5), None);
+        assert_eq!(immut.get(4..4).map(|b| b.len()), Some(0));
+        let sub = immut.get(1..3).unwrap();
+        assert_eq!(sub.len(), 2);
+        assert_eq!(sub.ptr().cast::<u8>(), unsafe { data.as_ptr().add(1) });
+
+        let mut_buf = MemoryRegion::new(&raw mut data[..], 0).host_buffer();
+        assert_eq!(mut_buf.get(3..1), None);
+        assert_eq!(mut_buf.get(usize::MAX..0), None);
+        assert_eq!(mut_buf.get(0..5), None);
+        let sub_mut = mut_buf.get(1..3).unwrap();
+        assert!(sub_mut.is_mutable());
+        assert_eq!(sub_mut.len(), 2);
+        assert_eq!(sub_mut.ptr_mut().cast::<u8>(), unsafe {
+            data.as_mut_ptr().add(1)
+        });
     }
 }
