@@ -304,12 +304,33 @@ pub(super) fn load_bpf_register(out: &mut Asm, reg: Reg) {
 
 /// Trap if the stack is not aligned for a host function call.
 fn debug_assert_sysv64_call_stack_alignment(out: &mut Asm) {
-    let _ = out;
+    if !crate::codegen::debug::options().stack_checks {
+        return;
+    }
+    let aligned = out.new_dynamic_label();
+    x64asm!(out
+        ; test esp, 15
+        ; jz =>aligned
+        ; int3
+        ; =>aligned
+    );
 }
 
 /// Trap if the stack is not aligned for an internal call of BPF code.
 fn debug_assert_bpf_call_stack_alignment(out: &mut Asm) {
-    let _ = out;
+    if !crate::codegen::debug::options().stack_checks {
+        return;
+    }
+    let (aligned, misaligned) = (out.new_dynamic_label(), out.new_dynamic_label());
+    x64asm!(out
+        ; test esp, 7
+        ; jnz =>misaligned
+        ; bt esp, 3
+        ; jc =>aligned
+        ; =>misaligned
+        ; int3
+        ; =>aligned
+    );
 }
 
 #[cfg(test)]
