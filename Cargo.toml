@@ -52,6 +52,10 @@ debugger = ["dep:gdbstub"]
 shuttle-test = ["dep:shuttle"]
 conf-stack-frame-size = []
 dev-context-only-utils = ["dep:qualifier_attr"]
+# Compile in the debugging aids of `codegen`.
+#
+# Use the `SBPF_DEBUG_*` environment variables to enable and/or configure them.
+codegen-debug = []
 
 [dev-dependencies]
 solana-sbpf = { path = ".", features = ["dev-context-only-utils"] }
