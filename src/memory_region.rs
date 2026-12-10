@@ -821,11 +821,11 @@ impl MemoryMapping {
         true
     }
 
-    /// Invokes access_violation_handler then loads `size_of::<T>()` bytes at the given guest address.
+    /// Invokes the access_violation_handler of the active mapping, then loads `size_of::<T>()`
+    /// bytes at the given guest address.
     #[cold]
     #[inline(never)]
     pub fn load_second_attempt<T: Pod + Into<u64>, C: ContextObject>(
-        &mut self,
         vm_addr: u64,
         mut vm: EncryptedHostAddressToEbpfVm<C>,
     ) {
@@ -834,7 +834,7 @@ impl MemoryMapping {
             vm.with_vm(|vm| {
                 let len = mem::size_of::<T>() as u64;
                 debug_assert!(len <= mem::size_of::<u64>() as u64);
-                debug_assert!(self.initialized);
+                debug_assert!(vm.memory().initialized);
                 vm.program_result = match invoke_access_violation_handler_then_map(
                     vm.context(),
                     AccessType::Load,
@@ -850,11 +850,11 @@ impl MemoryMapping {
         }
     }
 
-    /// Invokes access_violation_handler then stores `value` at the given guest address.
+    /// Invokes the access_violation_handler of the active mapping, then stores `value` at the given
+    /// guest address.
     #[cold]
     #[inline(never)]
     pub fn store_second_attempt<T: Pod, C: ContextObject>(
-        &mut self,
         value: T,
         vm_addr: u64,
         mut vm: EncryptedHostAddressToEbpfVm<C>,
@@ -864,7 +864,7 @@ impl MemoryMapping {
             vm.with_vm(|vm| {
                 let len = mem::size_of::<T>() as u64;
                 debug_assert!(len <= mem::size_of::<u64>() as u64);
-                debug_assert!(self.initialized);
+                debug_assert!(vm.memory().initialized);
                 vm.program_result = match invoke_access_violation_handler_then_map(
                     vm.context(),
                     AccessType::Store,
@@ -1997,7 +1997,6 @@ mod test {
                 &mut context_object,
                 0,
             );
-            let vm_address = vm.encrypted_host_address();
 
             assert_eq!(
                 vm.memory()
@@ -2021,8 +2020,11 @@ mod test {
             );
             assert!(copied.borrow().is_empty());
 
-            vm.memory()
-                .store_second_attempt(33u8, ebpf::MM_REGION_SIZE, vm_address);
+            MemoryMapping::store_second_attempt(
+                33u8,
+                ebpf::MM_REGION_SIZE,
+                vm.encrypted_host_address(),
+            );
             assert_eq!(original[0], 11);
             assert_eq!(
                 vm.memory()
@@ -2081,10 +2083,12 @@ mod test {
                 &mut context_object,
                 0,
             );
-            let vm_address = vm.encrypted_host_address();
 
-            vm.memory()
-                .store_second_attempt(55u8, ebpf::MM_REGION_SIZE, vm_address);
+            MemoryMapping::store_second_attempt(
+                55u8,
+                ebpf::MM_REGION_SIZE,
+                vm.encrypted_host_address(),
+            );
             assert_eq!(original1[0], 11);
             assert_eq!(
                 vm.memory()
