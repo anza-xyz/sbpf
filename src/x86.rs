@@ -273,7 +273,14 @@ impl X86Instruction {
                 0xc1 => OperandSize::S8,
                 0x81 => OperandSize::S32,
                 0xf7 if opcode_extension == 0 => OperandSize::S32,
-                _ => OperandSize::S0,
+                0xd3 | 0xf7 => OperandSize::S0,
+                _ => {
+                    debug_assert!(
+                        false,
+                        "alu_immediate: immediate size of this opcode is unknown"
+                    );
+                    OperandSize::S0
+                }
             },
             immediate,
             indirect,
