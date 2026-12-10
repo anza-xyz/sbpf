@@ -356,8 +356,11 @@ pub struct EbpfVm<'a, C: ContextObject> {
     pub registers: [u64; 12],
     /// ProgramResult inlined
     pub program_result: ProgramResult,
-    /// MemoryMapping inlined
-    pub(crate) memory_mapping: ptr::NonNull<MemoryMapping>,
+    /// Pointer to the active MemoryMapping, for use by the JIT.
+    ///
+    /// This is null outside of JIT guest code execution. Rust code should use [`EbpfVm::memory`]
+    /// instead.
+    pub(crate) memory_mapping: *mut MemoryMapping,
     /// Loader built-in program
     pub loader: Arc<BuiltinProgram<C>>,
     /// Collector for the instruction trace
@@ -387,7 +390,6 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                 stack_len
             } as u64);
 
-        let memory_mapping = context_object.active_mapping_ptr();
         EbpfVm {
             host_stack_pointer: std::ptr::null_mut(),
             call_depth: 0,
@@ -399,7 +401,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             stopwatch_denominator: 0,
             registers,
             program_result: ProgramResult::Ok(0),
-            memory_mapping,
+            memory_mapping: ptr::null_mut(),
             loader,
             #[cfg(feature = "debugger")]
             debug_port: std::env::var("VM_DEBUG_PORT")
@@ -467,6 +469,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                     }
                     cfg_select! {
                         all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64") => {
+                            self.memory_mapping = self.context().active_mapping_ptr().as_ptr();
                             let registers = self.registers;
                             compiled_program.invoke(executable.get_config(), self, registers);
                             break 'execute;
@@ -492,6 +495,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             }
         }
 
+        self.memory_mapping = ptr::null_mut();
         let due_insn_count = self.due_insn_count;
         let context = self.context();
         context.consume(due_insn_count);
@@ -544,12 +548,14 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
     // Intentionally not public. Users are expected to store their memory mapping inside – and
     // access from – C.
     pub(crate) fn memory(&mut self) -> &mut MemoryMapping {
-        // SAFETY: we've the unique reference to self here, so there can't be other live references
-        // to `C` either, whether via the memory_mapping or the context_object_pointer itself.
+        // SAFETY: The `ContextObject::active_mapping_ptr` contract requires the returned pointer
+        // to be valid for as long as the context object is. The returned reference is tied to
+        // `&mut self`, which also borrows the context object.
         //
-        // The `context_object_pointer` is pointing at a valid-to-dereference `C` at all times
-        // through the EbpfVm lifetime.
-        unsafe { self.memory_mapping.as_mut() }
+        // Note: the pointer is derived anew on every call rather than cached in
+        // `Self::memory_mapping` so that it is always a child of the context object pointer and is
+        // not invalidated by any intervening `&mut C` obtained via `EbpfVm::context`.
+        unsafe { self.context().active_mapping_ptr().as_mut() }
     }
 }
 

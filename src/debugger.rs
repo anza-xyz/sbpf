@@ -194,15 +194,12 @@ fn get_host_ptr<C: ContextObject>(
         }
     }
 
-    unsafe {
-        // SAFETY: The creator of EbpfVm must guarantee the `memory_mapping` pointer is valid.
-        let host_buffer = Result::from(interpreter.vm.memory_mapping.as_ref().map(
-            AccessType::Load,
-            vm_addr,
-            std::mem::size_of::<u8>() as u64,
-        ))?;
-        Ok(host_buffer.ptr().cast())
-    }
+    let host_buffer = Result::from(interpreter.vm.memory().map(
+        AccessType::Load,
+        vm_addr,
+        std::mem::size_of::<u8>() as u64,
+    ))?;
+    Ok(host_buffer.ptr().cast())
 }
 
 impl<'a, 'b, 'c, C: ContextObject> SingleThreadBase for Interpreter<'a, 'b, 'c, C> {

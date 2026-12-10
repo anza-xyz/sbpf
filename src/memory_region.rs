@@ -1997,10 +1997,10 @@ mod test {
                 &mut context_object,
                 0,
             );
-            let memory_mapping = unsafe { vm.memory_mapping.as_mut() };
+            let vm_address = vm.encrypted_host_address();
 
             assert_eq!(
-                memory_mapping
+                vm.memory()
                     .map(AccessType::Load, ebpf::MM_REGION_SIZE, 1)
                     .unwrap()
                     .ptr()
@@ -2008,33 +2008,30 @@ mod test {
                 original.as_ptr().addr()
             );
             assert_eq!(
-                memory_mapping
+                vm.memory()
                     .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
                     .unwrap(),
                 11
             );
             assert_eq!(
-                memory_mapping
+                vm.memory()
                     .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE + 1)
                     .unwrap(),
                 22
             );
             assert!(copied.borrow().is_empty());
 
-            memory_mapping.store_second_attempt(
-                33u8,
-                ebpf::MM_REGION_SIZE,
-                vm.encrypted_host_address(),
-            );
+            vm.memory()
+                .store_second_attempt(33u8, ebpf::MM_REGION_SIZE, vm_address);
             assert_eq!(original[0], 11);
             assert_eq!(
-                memory_mapping
+                vm.memory()
                     .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
                     .unwrap(),
                 33
             );
             assert_eq!(
-                memory_mapping
+                vm.memory()
                     .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE + 1)
                     .unwrap(),
                 22
@@ -2084,16 +2081,13 @@ mod test {
                 &mut context_object,
                 0,
             );
-            let memory_mapping = unsafe { vm.memory_mapping.as_mut() };
+            let vm_address = vm.encrypted_host_address();
 
-            memory_mapping.store_second_attempt(
-                55u8,
-                ebpf::MM_REGION_SIZE,
-                vm.encrypted_host_address(),
-            );
+            vm.memory()
+                .store_second_attempt(55u8, ebpf::MM_REGION_SIZE, vm_address);
             assert_eq!(original1[0], 11);
             assert_eq!(
-                memory_mapping
+                vm.memory()
                     .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
                     .unwrap(),
                 55
