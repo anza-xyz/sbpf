@@ -1,6 +1,6 @@
 [package]
 name = "solana-sbpf-fuzz"
-version = "0.29.0"
+version = "0.30.0"
 authors = ["Automatically generated"]
 publish = false
 edition = "2024"
@@ -11,8 +11,6 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "1.0", features = ["derive"] }
 libfuzzer-sys = "0.4"
-num-traits = "0.2"
-rayon = "1.5"
 
 [dependencies.solana-sbpf]
 path = ".."
