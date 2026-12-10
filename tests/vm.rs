@@ -79,8 +79,7 @@ fn test_gdbstub_architecture() {
                 &mut context_object,
                 stack,
                 heap,
-                Vec::new(),
-                None
+                Vec::new()
             );
             vm.context().remaining = 10_000_000_000;
             vm.debug_port = Some(debug_port);
@@ -197,8 +196,7 @@ fn test_gdbstub_sbpfv3_pc_and_text() {
         &mut context_object,
         stack,
         heap,
-        Vec::new(),
-        None
+        Vec::new()
     );
     let mut registers = vm.registers;
     registers[11] = executable.get_entrypoint_instruction_offset() as u64;

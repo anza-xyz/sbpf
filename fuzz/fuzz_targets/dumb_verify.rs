@@ -51,8 +51,7 @@ fuzz_target!(|data: DumbFuzzData| {
         &mut context_object,
         stack,
         heap,
-        vec![mem_region],
-        None
+        vec![mem_region]
     );
 
     let mut interp_call_frames = vec![CallFrame::default(); executable.get_config().max_call_depth];
