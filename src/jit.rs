@@ -40,7 +40,7 @@ use crate::{
 };
 
 /// The maximum machine code length in bytes of a program with no guest instructions
-pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 4096;
+pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 1024 * 6;
 /// The maximum machine code length in bytes of a single guest instruction
 pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 110;
 /// The maximum machine code length in bytes of an instruction meter checkpoint
