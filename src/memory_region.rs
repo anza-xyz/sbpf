@@ -959,7 +959,7 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
     vm_addr: u64,
     len: u64,
 ) -> StableResult<HostBuffer, EbpfError> {
-    let memory_mapping = unsafe { context_object.active_mapping_ptr().as_mut() };
+    let memory_mapping = context_object.active_mapping();
     let regions = memory_mapping.get_regions();
     let Some((region_index, region)) = memory_mapping.find_region(vm_addr) else {
         debug_assert!(memory_mapping.find_region(vm_addr).is_none());
@@ -976,7 +976,7 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
         .map_or(u64::MAX, |next_region| next_region.vm_addr)
         .saturating_sub(region.vm_addr);
     context_object.handle_access_violation(&mut region, max_len, access_type, vm_addr, len);
-    let memory_mapping = unsafe { context_object.active_mapping_ptr().as_mut() };
+    let memory_mapping = context_object.active_mapping();
     if region.host_buffer().is_mutable() || access_type != AccessType::Store {
         if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
             if let Err(err) = unsafe { memory_mapping.replace_region(region_index, region) } {
@@ -1006,7 +1006,7 @@ pub fn map_with_access_violation_handler<C: ContextObject>(
     vm_addr: u64,
     len: u64,
 ) -> StableResult<HostBuffer, EbpfError> {
-    let memory_mapping = unsafe { context_object.active_mapping_ptr().as_mut() };
+    let memory_mapping = context_object.active_mapping();
     if let Some(host_buffer) = memory_mapping.map_fast(access_type, vm_addr, len) {
         return StableResult::Ok(host_buffer);
     }

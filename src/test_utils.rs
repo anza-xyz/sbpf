@@ -20,7 +20,7 @@ use crate::{
     static_analysis::RegisterTraceEntry,
     vm::{CallFrame, Config, ContextObject, ExecutionMode},
 };
-use std::{fmt, ptr};
+use std::fmt;
 
 /// Callback for `ContextObject::handle_access_violation`.
 pub type TestAccessViolationHandler =
@@ -67,8 +67,8 @@ impl ContextObject for TestContextObject {
         self.remaining
     }
 
-    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping> {
-        ptr::NonNull::from_mut(&mut self.memory_mapping)
+    fn active_mapping(&mut self) -> &mut MemoryMapping {
+        &mut self.memory_mapping
     }
 
     fn handle_access_violation(
