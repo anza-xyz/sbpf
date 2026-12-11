@@ -15,7 +15,7 @@ use crate::{
             R_X86_64_64, R_X86_64_NONE, R_X86_64_RELATIVE,
         },
         types::{Elf64Ehdr, Elf64Phdr, Elf64Shdr, Elf64Word},
-        Elf64, ElfParserError,
+        Elf64, ElfParserError, FileHeaderField,
     },
     error::EbpfError,
     memory_region::MemoryRegion,
@@ -139,7 +139,7 @@ impl From<ElfParserError> for ElfError {
             | ElfParserError::InvalidAlignment
             | ElfParserError::NoStringTable
             | ElfParserError::NoDynamicStringTable
-            | ElfParserError::InvalidFileHeader
+            | ElfParserError::InvalidFileHeader(_)
             | ElfParserError::StringTooLong(_, _) => ElfError::FailedToParse(err.to_string()),
             ElfParserError::InvalidProgramHeader => ElfError::InvalidProgramHeader,
             ElfParserError::OutOfBounds => ElfError::ValueOutOfBounds,
@@ -504,29 +504,39 @@ impl<C: ContextObject> Executable<C> {
             ..mem::size_of::<Elf64Phdr>()
                 .saturating_mul(file_header.e_phnum as usize)
                 .saturating_add(mem::size_of::<Elf64Ehdr>());
-        if file_header.e_ident.ei_mag != ELFMAG
-            || file_header.e_ident.ei_class != ELFCLASS64
-            || file_header.e_ident.ei_data != ELFDATA2LSB
-            || file_header.e_ident.ei_version != EV_CURRENT as u8
-            || file_header.e_ident.ei_osabi != ELFOSABI_NONE
-            || file_header.e_ident.ei_abiversion != 0x00
-            || file_header.e_ident.ei_pad != [0x00; 7]
-            // file_header.e_type
-            || file_header.e_machine != EM_BPF
-            || file_header.e_version != EV_CURRENT
-            // file_header.e_entry
-            || file_header.e_phoff != mem::size_of::<Elf64Ehdr>() as u64
-            // file_header.e_shoff
-            // file_header.e_flags
-            || file_header.e_ehsize != mem::size_of::<Elf64Ehdr>() as u16
-            || file_header.e_phentsize != mem::size_of::<Elf64Phdr>() as u16
-            || file_header.e_phnum == 0
-            || program_header_table_range.end > elf_bytes.len()
-        // file_header.e_shentsize
-        // file_header.e_shnum
-        // file_header.e_shstrndx
-        {
-            return Err(ElfParserError::InvalidFileHeader);
+        // file_header.e_type, e_shoff, e_flags, e_shentsize, e_shnum and
+        // e_shstrndx are not checked.
+        let invalid_field = if file_header.e_ident.ei_mag != ELFMAG {
+            Some(FileHeaderField::EiMag)
+        } else if file_header.e_ident.ei_class != ELFCLASS64 {
+            Some(FileHeaderField::EiClass)
+        } else if file_header.e_ident.ei_data != ELFDATA2LSB {
+            Some(FileHeaderField::EiData)
+        } else if file_header.e_ident.ei_version != EV_CURRENT as u8 {
+            Some(FileHeaderField::EiVersion)
+        } else if file_header.e_ident.ei_osabi != ELFOSABI_NONE {
+            Some(FileHeaderField::EiOsabi)
+        } else if file_header.e_ident.ei_abiversion != 0x00 {
+            Some(FileHeaderField::EiAbiversion)
+        } else if file_header.e_ident.ei_pad != [0x00; 7] {
+            Some(FileHeaderField::EiPad)
+        } else if file_header.e_machine != EM_BPF {
+            Some(FileHeaderField::EMachine)
+        } else if file_header.e_version != EV_CURRENT {
+            Some(FileHeaderField::EVersion)
+        } else if file_header.e_phoff != mem::size_of::<Elf64Ehdr>() as u64 {
+            Some(FileHeaderField::EPhoff)
+        } else if file_header.e_ehsize != mem::size_of::<Elf64Ehdr>() as u16 {
+            Some(FileHeaderField::EEhsize)
+        } else if file_header.e_phentsize != mem::size_of::<Elf64Phdr>() as u16 {
+            Some(FileHeaderField::EPhentsize)
+        } else if file_header.e_phnum == 0 || program_header_table_range.end > elf_bytes.len() {
+            Some(FileHeaderField::EPhnum)
+        } else {
+            None
+        };
+        if let Some(field) = invalid_field {
+            return Err(ElfParserError::InvalidFileHeader(field));
         }
 
         const EXPECTED_PROGRAM_HEADERS: [(u32, u64); 2] = [
@@ -543,7 +553,7 @@ impl<C: ContextObject> Executable<C> {
             // then expect to start at the second program header instead.
             expected_program_headers.next();
         } else if file_header.e_phnum < 2 {
-            return Err(ElfParserError::InvalidFileHeader);
+            return Err(ElfParserError::InvalidFileHeader(FileHeaderField::EPhnum));
         }
         let mut expected_offset = program_header_table_range.end as u64;
         for (program_header, (p_flags, p_vaddr)) in
@@ -589,7 +599,7 @@ impl<C: ContextObject> Executable<C> {
                 .saturating_sub(1),
         ) || file_header.e_entry.checked_rem(ebpf::INSN_SIZE as u64) != Some(0)
         {
-            return Err(ElfParserError::InvalidFileHeader);
+            return Err(ElfParserError::InvalidFileHeader(FileHeaderField::EEntry));
         }
         let entry_pc = file_header
             .e_entry

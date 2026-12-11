@@ -24,8 +24,8 @@ pub const DEBUG_SYMBOL_NAME_LENGTH_MAXIMUM: usize = u8::MAX as usize;
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ElfParserError {
     /// ELF file header is inconsistent or unsupported
-    #[error("invalid file header")]
-    InvalidFileHeader,
+    #[error("invalid file header: {0}")]
+    InvalidFileHeader(FileHeaderField),
     /// Program header is inconsistent or unsupported
     #[error("invalid program header")]
     InvalidProgramHeader,
@@ -68,6 +68,80 @@ pub enum ElfParserError {
     /// No dynamic string table
     #[error("no dynamic string table")]
     NoDynamicStringTable,
+}
+
+/// The ELF file header field that failed validation
+///
+/// Carried by [`ElfParserError::InvalidFileHeader`]. The description is a
+/// `&'static str`, so constructing the error never allocates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileHeaderField {
+    /// `e_ident[EI_MAG0..=EI_MAG3]`
+    EiMag,
+    /// `e_ident[EI_CLASS]`
+    EiClass,
+    /// `e_ident[EI_DATA]`
+    EiData,
+    /// `e_ident[EI_VERSION]`
+    EiVersion,
+    /// `e_ident[EI_OSABI]`
+    EiOsabi,
+    /// `e_ident[EI_ABIVERSION]`
+    EiAbiversion,
+    /// `e_ident[EI_PAD..]`
+    EiPad,
+    /// `e_machine`
+    EMachine,
+    /// `e_version`
+    EVersion,
+    /// `e_entry`
+    EEntry,
+    /// `e_phoff`
+    EPhoff,
+    /// `e_ehsize`
+    EEhsize,
+    /// `e_phentsize`
+    EPhentsize,
+    /// `e_phnum`
+    EPhnum,
+    /// `e_shentsize`
+    EShentsize,
+    /// `e_shstrndx`
+    EShstrndx,
+}
+
+impl FileHeaderField {
+    /// Returns the field name and the requirement it failed.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::EiMag => "EI_MAG, expected 0x7f 'E' 'L' 'F'",
+            Self::EiClass => "EI_CLASS, expected ELFCLASS64",
+            Self::EiData => "EI_DATA, expected ELFDATA2LSB",
+            Self::EiVersion => "EI_VERSION, expected EV_CURRENT",
+            Self::EiOsabi => "EI_OSABI, expected ELFOSABI_NONE",
+            Self::EiAbiversion => "EI_ABIVERSION, expected 0",
+            Self::EiPad => "EI_PAD, expected all zero bytes",
+            Self::EMachine => "e_machine, expected EM_BPF",
+            Self::EVersion => "e_version, expected EV_CURRENT",
+            Self::EEntry => {
+                "e_entry, expected an instruction aligned address inside the bytecode segment"
+            }
+            Self::EPhoff => {
+                "e_phoff, expected the program header table right after the file header"
+            }
+            Self::EEhsize => "e_ehsize, expected the size of Elf64Ehdr",
+            Self::EPhentsize => "e_phentsize, expected the size of Elf64Phdr",
+            Self::EPhnum => "e_phnum, program header table is empty, too short or exceeds the file",
+            Self::EShentsize => "e_shentsize, expected the size of Elf64Shdr",
+            Self::EShstrndx => "e_shstrndx, expected an index below e_shnum",
+        }
+    }
+}
+
+impl fmt::Display for FileHeaderField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.description())
+    }
 }
 
 impl Elf64Phdr {
@@ -156,17 +230,29 @@ impl<'a> Elf64<'a> {
     pub fn parse(elf_bytes: &'a [u8]) -> Result<Self, ElfParserError> {
         let (file_header_range, file_header) = Self::parse_file_header(elf_bytes)?;
 
-        if file_header.e_ident.ei_mag != ELFMAG
-            || file_header.e_ident.ei_class != ELFCLASS64
-            || file_header.e_ident.ei_data != ELFDATA2LSB
-            || file_header.e_ident.ei_version != EV_CURRENT as u8
-            || file_header.e_version != EV_CURRENT
-            || file_header.e_ehsize != mem::size_of::<Elf64Ehdr>() as u16
-            || file_header.e_phentsize != mem::size_of::<Elf64Phdr>() as u16
-            || file_header.e_shentsize != mem::size_of::<Elf64Shdr>() as u16
-            || file_header.e_shstrndx >= file_header.e_shnum
-        {
-            return Err(ElfParserError::InvalidFileHeader);
+        let invalid_field = if file_header.e_ident.ei_mag != ELFMAG {
+            Some(FileHeaderField::EiMag)
+        } else if file_header.e_ident.ei_class != ELFCLASS64 {
+            Some(FileHeaderField::EiClass)
+        } else if file_header.e_ident.ei_data != ELFDATA2LSB {
+            Some(FileHeaderField::EiData)
+        } else if file_header.e_ident.ei_version != EV_CURRENT as u8 {
+            Some(FileHeaderField::EiVersion)
+        } else if file_header.e_version != EV_CURRENT {
+            Some(FileHeaderField::EVersion)
+        } else if file_header.e_ehsize != mem::size_of::<Elf64Ehdr>() as u16 {
+            Some(FileHeaderField::EEhsize)
+        } else if file_header.e_phentsize != mem::size_of::<Elf64Phdr>() as u16 {
+            Some(FileHeaderField::EPhentsize)
+        } else if file_header.e_shentsize != mem::size_of::<Elf64Shdr>() as u16 {
+            Some(FileHeaderField::EShentsize)
+        } else if file_header.e_shstrndx >= file_header.e_shnum {
+            Some(FileHeaderField::EShstrndx)
+        } else {
+            None
+        };
+        if let Some(field) = invalid_field {
+            return Err(ElfParserError::InvalidFileHeader(field));
         }
 
         let (program_header_table_range, program_header_table) =

@@ -7,7 +7,8 @@ use solana_sbpf::{
     elf_parser::{
         consts::{ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_NONE, EM_BPF, ET_REL},
         types::{Elf64Ehdr, Elf64Phdr, Elf64Shdr},
-        Elf64, ElfParserError, DEBUG_SYMBOL_NAME_LENGTH_MAXIMUM, SECTION_NAME_LENGTH_MAXIMUM,
+        Elf64, ElfParserError, FileHeaderField, DEBUG_SYMBOL_NAME_LENGTH_MAXIMUM,
+        SECTION_NAME_LENGTH_MAXIMUM,
     },
     memory_region::{AccessType, MemoryMapping},
     program::{BuiltinFunctionDefinition, BuiltinProgram, SBPFVersion},
@@ -55,23 +56,31 @@ fn test_strict_header() {
     assert_eq!(err, ElfParserError::OutOfBounds);
 
     // Break the file header one byte at a time
-    let expected_results = std::iter::repeat_n(&Err(ElfParserError::InvalidFileHeader), 16)
-        .chain(std::iter::repeat_n(&Ok(()), 2))
-        .chain(std::iter::repeat_n(
-            &Err(ElfParserError::InvalidFileHeader),
-            22,
-        ))
-        .chain(std::iter::repeat_n(&Ok(()), 12))
-        .chain(std::iter::repeat_n(
-            &Err(ElfParserError::InvalidFileHeader),
-            6,
-        ))
-        .chain(std::iter::repeat_n(&Ok(()), 6));
-    for (offset, expected) in (0..std::mem::size_of::<Elf64Ehdr>()).zip(expected_results) {
+    let expected_result = |offset: usize| -> Result<(), ElfParserError> {
+        let field = match offset {
+            0..4 => FileHeaderField::EiMag,
+            4 => FileHeaderField::EiClass,
+            5 => FileHeaderField::EiData,
+            6 => FileHeaderField::EiVersion,
+            7 => FileHeaderField::EiOsabi,
+            8 => FileHeaderField::EiAbiversion,
+            9..16 => FileHeaderField::EiPad,
+            18..20 => FileHeaderField::EMachine,
+            20..24 => FileHeaderField::EVersion,
+            24..32 => FileHeaderField::EEntry,
+            32..40 => FileHeaderField::EPhoff,
+            52..54 => FileHeaderField::EEhsize,
+            54..56 => FileHeaderField::EPhentsize,
+            56..58 => FileHeaderField::EPhnum,
+            _ => return Ok(()),
+        };
+        Err(ElfParserError::InvalidFileHeader(field))
+    };
+    for offset in 0..std::mem::size_of::<Elf64Ehdr>() {
         let mut elf_bytes = elf_bytes.clone();
         elf_bytes[offset] = 0xAF;
         let result = ElfExecutable::load_with_strict_parser(&elf_bytes, loader.clone()).map(|_| ());
-        assert_eq!(&result, expected);
+        assert_eq!(result, expected_result(offset), "offset {offset}");
     }
 
     // Break the program header table one byte at a time
@@ -108,7 +117,10 @@ fn test_strict_header() {
         elf_bytes[std::mem::size_of::<Elf64Ehdr>() + std::mem::offset_of!(Elf64Phdr, p_offset)] =
             0x40;
         let err = ElfExecutable::load_with_strict_parser(&elf_bytes, loader.clone()).unwrap_err();
-        assert_eq!(err, ElfParserError::InvalidFileHeader);
+        assert_eq!(
+            err,
+            ElfParserError::InvalidFileHeader(FileHeaderField::EPhnum)
+        );
         // Check that skipping the rodata with the PF_X flag indication succeeds
         elf_bytes[std::mem::size_of::<Elf64Ehdr>()
             ..std::mem::size_of::<Elf64Ehdr>() + std::mem::size_of::<Elf64Phdr>()]
@@ -125,6 +137,120 @@ fn test_strict_header() {
         elf_bytes[0xA0] = 0x29;
         let err = ElfExecutable::load_with_strict_parser(&elf_bytes, loader.clone()).unwrap_err();
         assert_eq!(err, ElfParserError::InvalidProgramHeader);
+    }
+}
+
+/// Mutates one field of an ELF file header.
+type CorruptHeader = fn(&mut Elf64Ehdr);
+
+fn write_file_header(elf_bytes: &[u8], header: Elf64Ehdr) -> Vec<u8> {
+    let mut bytes = elf_bytes.to_vec();
+    unsafe { std::ptr::write_unaligned(bytes.as_mut_ptr().cast::<Elf64Ehdr>(), header) };
+    bytes
+}
+
+#[test]
+fn test_strict_header_names_invalid_field() {
+    let elf_bytes = std::fs::read("tests/elfs/strict_header.so").expect("failed to read elf file");
+    let loader = loader();
+    let header = Elf64::parse_file_header(&elf_bytes).unwrap().1.clone();
+
+    let cases: [(CorruptHeader, FileHeaderField, &str); 16] = [
+        (
+            |h| h.e_ident.ei_mag = *b"\x7fELG",
+            FileHeaderField::EiMag,
+            "EI_MAG",
+        ),
+        (
+            |h| h.e_ident.ei_class = ELFCLASS32,
+            FileHeaderField::EiClass,
+            "EI_CLASS",
+        ),
+        (
+            |h| h.e_ident.ei_data = ELFDATA2MSB,
+            FileHeaderField::EiData,
+            "EI_DATA",
+        ),
+        (
+            |h| h.e_ident.ei_version = 2,
+            FileHeaderField::EiVersion,
+            "EI_VERSION",
+        ),
+        (
+            |h| h.e_ident.ei_osabi = 1,
+            FileHeaderField::EiOsabi,
+            "EI_OSABI",
+        ),
+        (
+            |h| h.e_ident.ei_abiversion = 1,
+            FileHeaderField::EiAbiversion,
+            "EI_ABIVERSION",
+        ),
+        (
+            |h| h.e_ident.ei_pad[6] = 1,
+            FileHeaderField::EiPad,
+            "EI_PAD",
+        ),
+        (|h| h.e_machine = 42, FileHeaderField::EMachine, "e_machine"),
+        (|h| h.e_version = 2, FileHeaderField::EVersion, "e_version"),
+        (|h| h.e_phoff = 0x48, FileHeaderField::EPhoff, "e_phoff"),
+        (|h| h.e_ehsize = 0x41, FileHeaderField::EEhsize, "e_ehsize"),
+        (
+            |h| h.e_phentsize = 0x39,
+            FileHeaderField::EPhentsize,
+            "e_phentsize",
+        ),
+        (|h| h.e_phnum = 0, FileHeaderField::EPhnum, "e_phnum"),
+        (|h| h.e_phnum = u16::MAX, FileHeaderField::EPhnum, "e_phnum"),
+        (|h| h.e_entry += 1, FileHeaderField::EEntry, "e_entry"),
+        (|h| h.e_entry = 0, FileHeaderField::EEntry, "e_entry"),
+    ];
+    for (corrupt, field, name) in cases {
+        let mut header = header.clone();
+        corrupt(&mut header);
+        let bytes = write_file_header(&elf_bytes, header);
+        let err = ElfExecutable::load_with_strict_parser(&bytes, loader.clone()).unwrap_err();
+        assert_eq!(err, ElfParserError::InvalidFileHeader(field));
+        let message = err.to_string();
+        assert!(
+            message.starts_with("invalid file header: ") && message.contains(name),
+            "{}",
+            message
+        );
+    }
+}
+
+#[test]
+fn test_lenient_header_names_invalid_field() {
+    let elf_bytes = std::fs::read("tests/elfs/relative_call_sbpfv0.so").unwrap();
+    let header = Elf64::parse(&elf_bytes).unwrap().file_header().clone();
+
+    let cases: [(CorruptHeader, FileHeaderField); 9] = [
+        (|h| h.e_ident.ei_mag = *b"\x7fELG", FileHeaderField::EiMag),
+        (
+            |h| h.e_ident.ei_class = ELFCLASS32,
+            FileHeaderField::EiClass,
+        ),
+        (|h| h.e_ident.ei_data = ELFDATA2MSB, FileHeaderField::EiData),
+        (|h| h.e_ident.ei_version = 2, FileHeaderField::EiVersion),
+        (|h| h.e_version = 2, FileHeaderField::EVersion),
+        (|h| h.e_ehsize = 0x41, FileHeaderField::EEhsize),
+        (|h| h.e_phentsize = 0x39, FileHeaderField::EPhentsize),
+        (|h| h.e_shentsize = 0x41, FileHeaderField::EShentsize),
+        (|h| h.e_shstrndx = h.e_shnum, FileHeaderField::EShstrndx),
+    ];
+    for (corrupt, field) in cases {
+        let mut header = header.clone();
+        corrupt(&mut header);
+        let bytes = write_file_header(&elf_bytes, header);
+        assert_eq!(
+            Elf64::parse(&bytes).unwrap_err(),
+            ElfParserError::InvalidFileHeader(field)
+        );
+        assert_eq!(
+            ElfExecutable::load(&bytes, loader()).unwrap_err(),
+            ElfError::FailedToParse(format!("invalid file header: {field}"))
+        );
     }
 }
 
