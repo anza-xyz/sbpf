@@ -15,7 +15,8 @@ impl SupportingCode {
     ///
     /// The meter must have been validated already.
     fn internal_call(out: &mut Asm, callee: Callee) {
-        let [outside, too_deep, interpreted, resolved] = [(); 4].map(|()| out.new_dynamic_label());
+        let [outside, too_deep, interpreted, resolved, high_stack_mode_switch, post_call] =
+            std::array::from_fn(|_| out.new_dynamic_label());
         let insn_mask = (ebpf::INSN_SIZE as i8).checked_neg().unwrap();
         x64asm!(out
             ; sub QWORD [BYTE frame_disp!(calls_remaining) + rbp], 1
@@ -64,14 +65,26 @@ impl SupportingCode {
             // Depending on sBPF version, `r10` can be managed by the runtime or by the guest code.
             // This code currently handles both variants at the same time, but could be split out
             // into separate implementations as a minor optimization.
-            //
-            // The extra push keeps the stack aligned for the call.
             ; push R10
-            ; push R10
-            ; add R10, [BYTE frame_disp!(stack_frame_bump) + rbp]
+            ; push QWORD [BYTE frame_disp!(stack_check) + rbp]
+
+            // Maintain fields for fast stack accesses, see [`entry::FastStackAccess`].
+            // frame.stack_check += frame.stack_frame_bump
+            ; mov R10, [BYTE frame_disp!(stack_frame_bump) + rbp]
+            ; add R10, [BYTE frame_disp!(stack_check) + rbp]
+            ; mov [BYTE frame_disp!(stack_check) + rbp], R10
+            // Whether the call switches from the low mode to the high mode, that is, whether
+            // `frame.stack_check_switch <= frame.stack_check < (switch + k)`.
+            ; sub R10, [DWORD frame_disp!(DWORD stack_check_switch) + rbp]
+            ; cmp R10, [DWORD frame_disp!(DWORD stack_check_k) + rbp]
+            ; jb =>high_stack_mode_switch
+            ; mov R10, [BYTE frame_disp!(stack_frame_bump) + rbp]
+            ; add R10, [rsp + 8]
+
             ;; debug_assert_bpf_call_stack_alignment(out)
             ; call RTEMP
-            ; pop R10
+            ; =>post_call
+            ; pop QWORD [BYTE frame_disp!(stack_check) + rbp]
             ; pop R10
             ; pop R9
             ; pop R8
@@ -83,6 +96,19 @@ impl SupportingCode {
             ; add RMETER, RTEMP
             ; add QWORD [BYTE frame_disp!(calls_remaining) + rbp], 1
             ; ret
+
+            // Switch to the high mode for the duration of the call.
+            ; =>high_stack_mode_switch
+            ; mov R10, [DWORD frame_disp!(DWORD stack_check_k) + rbp]
+            ; add [BYTE frame_disp!(stack_check) + rbp], R10
+            ; sub [BYTE frame_disp!(stack_base) + rbp], R10
+            ; mov R10, [BYTE frame_disp!(stack_frame_bump) + rbp]
+            ; add R10, [rsp + 8]
+            ;; debug_assert_bpf_call_stack_alignment(out)
+            ; call RTEMP
+            ; mov R10, [DWORD frame_disp!(DWORD stack_check_k) + rbp]
+            ; add [BYTE frame_disp!(stack_base) + rbp], R10
+            ; jmp =>post_call
 
             ; =>outside
             ;; terminate(out, SIG_CALL_OUTSIDE_TEXT_SEGMENT)

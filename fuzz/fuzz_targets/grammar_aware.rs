@@ -42,11 +42,7 @@ pub enum FuzzedOp {
 impl FuzzedOp {
     fn similarity(&self, other: &FuzzedOp) -> Option<u8> {
         if std::mem::discriminant(self) == std::mem::discriminant(other) {
-            if self == other {
-                Some(0)
-            } else {
-                Some(8)
-            }
+            if self == other { Some(0) } else { Some(8) }
         } else {
             None
         }

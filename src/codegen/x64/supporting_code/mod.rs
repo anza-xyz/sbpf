@@ -225,6 +225,22 @@ fn is_clobbered_by_sysv64(reg: Reg) -> bool {
     BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0
 }
 
+/// Reload `reg` into `to` from stack slots spilled by [`push_for_sysv64_call`].
+///
+/// Stack pointer must be exactly as it was left by a preceding `push_for_sysv64_call`.
+/// This function can only operate on registers that are clobbered by sysv64 ABI.
+fn reload_pushed_for_sysv64_call(out: &mut Asm, to: u8, reg: Reg) {
+    assert!(is_clobbered_by_sysv64(reg));
+    let pushed_after = Reg::ALL
+        .iter()
+        // pushes are in order, offset from rsp has to be determined in reverse.
+        .rev()
+        .take_while(|&&r| r != reg)
+        .filter(|&&r| is_clobbered_by_sysv64(r));
+    let slot = i8::try_from(pushed_after.count().checked_mul(8).unwrap()).unwrap();
+    x64asm!(out; mov Rq(to), [BYTE slot + rsp]);
+}
+
 /// Like [`push_for_sysv64_call`], but spill the BPF registers into [`EbpfVm::registers`].
 ///
 /// Leaves the `EbpfVm` in `rax`.
@@ -232,7 +248,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
     x64asm!(out
         ; push RTEMP
         ; push RMETER
-        ; mov rax, [BYTE frame_disp!(vm) + rbp]
+        ; mov rax, [DWORD frame_disp!(DWORD vm) + rbp]
     );
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
@@ -245,7 +261,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
 /// touch the flags or `rax`.
 fn reload_after_sysv64_call(out: &mut Asm) {
     // `RTEMP` is popped right after.
-    x64asm!(out; mov rcx, [BYTE frame_disp!(vm) + rbp]);
+    x64asm!(out; mov rcx, [DWORD frame_disp!(DWORD vm) + rbp]);
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
             load_bpf_register(out, reg);
@@ -288,12 +304,33 @@ pub(super) fn load_bpf_register(out: &mut Asm, reg: Reg) {
 
 /// Trap if the stack is not aligned for a host function call.
 fn debug_assert_sysv64_call_stack_alignment(out: &mut Asm) {
-    let _ = out;
+    if !crate::codegen::debug::options().stack_checks {
+        return;
+    }
+    let aligned = out.new_dynamic_label();
+    x64asm!(out
+        ; test esp, 15
+        ; jz =>aligned
+        ; int3
+        ; =>aligned
+    );
 }
 
 /// Trap if the stack is not aligned for an internal call of BPF code.
 fn debug_assert_bpf_call_stack_alignment(out: &mut Asm) {
-    let _ = out;
+    if !crate::codegen::debug::options().stack_checks {
+        return;
+    }
+    let (aligned, misaligned) = (out.new_dynamic_label(), out.new_dynamic_label());
+    x64asm!(out
+        ; test esp, 7
+        ; jnz =>misaligned
+        ; bt esp, 3
+        ; jc =>aligned
+        ; =>misaligned
+        ; int3
+        ; =>aligned
+    );
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "solana-sbpf"
-version = "0.29.0"
+version = "0.30.0"
 description = "Virtual machine and JIT compiler for eBPF programs"
 authors = ["Anza Maintainers <maintainers@anza.xyz>"]
 repository = "https://github.com/anza-xyz/sbpf"
@@ -52,6 +52,10 @@ debugger = ["dep:gdbstub"]
 shuttle-test = ["dep:shuttle"]
 conf-stack-frame-size = []
 dev-context-only-utils = ["dep:qualifier_attr"]
+# Compile in the development aids for the runtime.
+#
+# Use the `SBPF_DEV_*` environment variables to enable and/or configure the aids.
+runtime-dev = []
 
 [dev-dependencies]
 solana-sbpf = { path = ".", features = ["dev-context-only-utils"] }
