@@ -26,11 +26,10 @@ macro_rules! translate_memory_access {
         match $fast {
             Some(v) => v,
             None => {
-                let encrypted_vm = $self.vm.encrypted_host_address();
-                $self.vm.memory().$second_op::<$T, $C>(
+                crate::memory_region::MemoryMapping::$second_op::<$T, $C>(
                     $($rest,)*
                     $vm_addr,
-                    encrypted_vm,
+                    $self.vm.encrypted_host_address(),
                 );
                 $self.vm.due_insn_count = 0;
                 if let ProgramResult::Ok(v) = &$self.vm.program_result {

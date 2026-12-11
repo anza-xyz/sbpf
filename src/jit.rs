@@ -1635,9 +1635,8 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     _ => unreachable!()
                 };
                 self.emit_rust_call(Value::Constant64(load, false), &[
-                    Argument { index: 2, value: Value::Register(REGISTER_PTR_TO_VM) },
-                    Argument { index: 1, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
-                    Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
+                    Argument { index: 1, value: Value::Register(REGISTER_PTR_TO_VM) },
+                    Argument { index: 0, value: Value::Register(REGISTER_SCRATCH) },
                 ], &[]);
                 self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
             } else { // AccessType::Store
@@ -1672,10 +1671,9 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     _ => unreachable!()
                 };
                 self.emit_rust_call(Value::Constant64(store, false), &[
-                    Argument { index: 3, value: Value::Register(REGISTER_PTR_TO_VM) },
-                    Argument { index: 2, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
-                    Argument { index: 1, value: Value::RegisterIndirect(RSP, 80, false) },
-                    Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
+                    Argument { index: 2, value: Value::Register(REGISTER_PTR_TO_VM) },
+                    Argument { index: 1, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
+                    Argument { index: 0, value: Value::RegisterIndirect(RSP, 80, false) },
                 ], &[]);
                 self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
             }

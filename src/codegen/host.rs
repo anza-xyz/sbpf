@@ -313,9 +313,7 @@ host_abi! {
             // The budget has been exceeded. That takes precedence over the memory error.
             return HostCallResult::failed();
         }
-        let encrypted_vm = vm.encrypted_host_address();
-        vm.memory()
-            .load_second_attempt::<T, C>(vm_addr, encrypted_vm);
+        MemoryMapping::load_second_attempt::<T, C>(vm_addr, vm.encrypted_host_address());
         meter.take_back_from_vm(vm);
         HostCallResult::of_program_result(vm)
     }
@@ -334,9 +332,11 @@ host_abi! {
         if !meter.hand_over_to_vm(vm) {
             return HostCallStatus::Failed;
         }
-        let encrypted_vm = vm.encrypted_host_address();
-        vm.memory()
-            .store_second_attempt::<T, C>(T::truncated_from(value), vm_addr, encrypted_vm);
+        MemoryMapping::store_second_attempt::<T, C>(
+            T::truncated_from(value),
+            vm_addr,
+            vm.encrypted_host_address(),
+        );
         meter.take_back_from_vm(vm);
         HostCallResult::of_program_result(vm).status
     }
