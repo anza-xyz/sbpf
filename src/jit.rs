@@ -1601,14 +1601,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             (4, 1i32), (4, 2i32), (4, 4i32), (4, 8i32),
             (8, 1i32), (8, 2i32), (8, 4i32), (8, 8i32),
         ] {
-            let target_offset = *anchor_base + len.trailing_zeros() as usize;
-            self.set_anchor(ANCHOR_TRANSLATE_MEMORY_ADDRESS + target_offset);
-            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3B, REGISTER_INSTRUCTION_METER, RSP, Some(X86IndirectAccess::OffsetIndexShift(-8, RSP, 0)))); // cmp REGISTER_INSTRUCTION_METER, pc (on rsp);
-            self.emit_ins(X86Instruction::conditional_jump_immediate(0x86, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
-            // skip over the two slots pushed by the caller, we'll pop them before returning
-            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, 24, None)); // RSP -= 24
-            // call MemoryMapping::(load|store)_first_attempt, which returns whether it succeeded in RAX
-            // (and the loaded value in RDX.) Keep the vm_addr for the second attempt and free up RAX.
+            self.set_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK);
             if *anchor_base == 0 { // AccessType::Load
                 let load = match len {
                     1 => MemoryMapping::load_first_attempt::<u8> as *const u8 as i64,
@@ -1680,19 +1673,24 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                 ], &[]);
                 self.emit_instruction_meter_from_vm(Value::RegisterIndirect(RSP, 16, false));
             }
-
             // Throw error if the result indicates one
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, 16, None)); // RSP += 16
             self.emit_ins(X86Instruction::pop(REGISTER_SCRATCH)); // REGISTER_SCRATCH = pc
             self.emit_check_result_is_ok();
             self.emit_ins(X86Instruction::conditional_jump_immediate(0x85, self.relative_to_anchor(ANCHOR_THROW_EXCEPTION_UNCHECKED, 6)));
-
             if *anchor_base == 0 { // AccessType::Load
                 // unwrap() the result into REGISTER_SCRATCH
                 self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_SCRATCH, X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::ProgramResult) + std::mem::size_of::<u64>() as i32)));
             }
-
             self.emit_ins(X86Instruction::return_near());
+
+            let target_offset = *anchor_base + len.trailing_zeros() as usize;
+            self.set_anchor(ANCHOR_TRANSLATE_MEMORY_ADDRESS + target_offset);
+            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x3B, REGISTER_INSTRUCTION_METER, RSP, Some(X86IndirectAccess::OffsetIndexShift(-8, RSP, 0)))); // cmp REGISTER_INSTRUCTION_METER, pc (on rsp);
+            self.emit_ins(X86Instruction::conditional_jump_immediate(0x86, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
+            // skip over the two slots pushed by the caller, we'll pop them before returning
+            self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, 24, None)); // RSP -= 24
+            self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 5)));
         }
     }
 
