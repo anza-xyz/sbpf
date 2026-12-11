@@ -85,8 +85,7 @@ fn test_verifier_success() {
         &mut context_object,
         stack,
         heap,
-        Vec::new(),
-        None
+        Vec::new()
     );
 }
 

@@ -17,7 +17,7 @@ use crate::{
     elf::Executable,
     error::{EbpfError, ProgramResult},
     interpreter::Interpreter,
-    memory_region::MemoryMapping,
+    memory_region::{AccessType, MemoryMapping, MemoryRegion},
     program::{BuiltinFunction, BuiltinProgram, FunctionRegistry, SBPFVersion},
     static_analysis::{Analysis, DummyContextObject, RegisterTraceEntry},
 };
@@ -202,6 +202,26 @@ pub trait ContextObject {
     fn get_remaining(&self) -> u64;
     /// Return a mutable pointer to the active MemoryMapping
     fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping>;
+    /// Called when an access to `region` of the active [`MemoryMapping`] is not allowed, before
+    /// an access violation is raised.
+    ///
+    /// `region` is the faulting region and `region_max_len` is the distance to the start of the
+    /// next region. If this handler makes the access valid (e.g. via [`MemoryRegion::redirect`]),
+    /// this `region` will replace the original region in the active mapping and the access will be
+    /// retried.
+    ///
+    /// By default no handling is attempted.
+    #[inline]
+    fn handle_access_violation(
+        &mut self,
+        region: &mut MemoryRegion,
+        region_max_len: u64,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) {
+        let _ = (region, region_max_len, access_type, vm_addr, len);
+    }
 }
 
 /// Statistic of taken branches (from a recorded trace)

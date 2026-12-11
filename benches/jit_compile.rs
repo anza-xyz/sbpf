@@ -36,8 +36,7 @@ mod x86_64 {
                     &mut context_object,
                     stack,
                     heap,
-                    Vec::new(),
-                    None
+                    Vec::new()
                 );
             })
         });

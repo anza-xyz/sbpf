@@ -39,8 +39,7 @@ fuzz_target!(|prog: &[u8]| {
         &mut interp_context_object,
         interp_stack,
         interp_heap,
-        vec![interp_mem_region],
-        None
+        vec![interp_mem_region]
     );
     let mut interp_call_frames = vec![CallFrame::default(); executable.get_config().max_call_depth];
     #[allow(unused)]
@@ -63,8 +62,7 @@ fuzz_target!(|prog: &[u8]| {
             &mut jit_context_object,
             jit_stack,
             jit_heap,
-            vec![jit_mem_region],
-            None
+            vec![jit_mem_region]
         );
         let (_jit_ins_count, jit_res) =
             jit_vm.execute_program(&executable, &mut ExecutionMode::Jit, &mut []);

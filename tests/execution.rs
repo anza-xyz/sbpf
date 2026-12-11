@@ -3766,8 +3766,7 @@ fn execute_generated_program(prog: &[u8]) -> bool {
             &mut context_object,
             stack,
             heap,
-            vec![mem_region],
-            None
+            vec![mem_region]
         );
         let (instruction_count_interpreter, result_interpreter) = vm.execute_program(
             &executable,
@@ -3790,8 +3789,7 @@ fn execute_generated_program(prog: &[u8]) -> bool {
         &mut context_object,
         stack,
         heap,
-        vec![mem_region],
-        None
+        vec![mem_region]
     );
     let (instruction_count_jit, result_jit) =
         vm.execute_program(&executable, &mut ExecutionMode::Jit, &mut []);
@@ -4626,15 +4624,7 @@ fn test_jmp32_sbpfv0() {
         ("parrot interpreter", ExecutionMode::ParrotInterpreted),
     ] {
         let mut context_object = TestContextObject::new(10);
-        create_vm!(
-            vm,
-            &executable,
-            &mut context_object,
-            stack,
-            heap,
-            vec![],
-            None
-        );
+        create_vm!(vm, &executable, &mut context_object, stack, heap, vec![]);
         let mut mode = mode;
         let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
         let (_, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
@@ -4768,15 +4758,7 @@ fn test_parrot_compile_cached() {
         let mut results = Vec::new();
         for mode in [ExecutionMode::Interpreted, ExecutionMode::Jit] {
             let mut context_object = TestContextObject::new(100);
-            create_vm!(
-                vm,
-                &executable,
-                &mut context_object,
-                stack,
-                heap,
-                vec![],
-                None
-            );
+            create_vm!(vm, &executable, &mut context_object, stack, heap, vec![]);
             let mut mode = mode;
             let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
             let (count, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
@@ -4817,15 +4799,7 @@ fn test_max_call_depth_zero() {
             _ => unreachable!(),
         }
         let mut context_object = TestContextObject::new(10);
-        create_vm!(
-            vm,
-            &executable,
-            &mut context_object,
-            stack,
-            heap,
-            vec![],
-            None
-        );
+        create_vm!(vm, &executable, &mut context_object, stack, heap, vec![]);
         let mut mode = mode;
         let mut call_frames = vec![CallFrame::default(); 1];
         let (_, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
@@ -4876,18 +4850,14 @@ fn test_access_violation_handler() {
                     run => |executable, context_object, mut input_region, mode| {
                         let copy = Rc::new(RefCell::new(grown.clone()));
                         input_region.access_violation_handler_payload = Some(0);
-                        run_program(
-                            executable,
-                            context_object,
-                            vec![input_region],
+                        context_object.access_violation_handler =
                             Some(Box::new(move |context_object, region, _, _, _, _| {
                                 context_object.consume(HANDLER_COST);
                                 // SAFETY: `copy` is kept alive by the handler for as long as the
                                 // mapping is.
                                 unsafe { region.redirect(&raw mut copy.borrow_mut()[..]) };
-                            })),
-                            mode,
-                        )
+                            }));
+                        run_program(executable, context_object, vec![input_region], mode)
                     },
                 );
             }

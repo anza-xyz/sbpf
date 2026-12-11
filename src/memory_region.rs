@@ -10,21 +10,6 @@ use crate::{
 use std::fmt::Formatter;
 use std::{array, cell::UnsafeCell, fmt, mem, ops::Range, ptr};
 
-/// Callback executed before generate_access_violation()
-pub type AccessViolationHandler =
-    Box<dyn Fn(&mut dyn ContextObject, &mut MemoryRegion, u64, AccessType, u64, u64)>;
-/// Fail always
-#[allow(clippy::result_unit_err)]
-pub fn default_access_violation_handler(
-    _context_object: &mut dyn ContextObject,
-    _region: &mut MemoryRegion,
-    _region_max_len: u64,
-    _access_type: AccessType,
-    _vm_addr: u64,
-    _len: u64,
-) {
-}
-
 /// Types that can be used as backing memory for memory mappings.
 ///
 /// ## Safety
@@ -236,7 +221,7 @@ pub struct MemoryRegion {
     host: HostBuffer,
     /// start virtual address
     vm_addr: u64,
-    /// User defined payload for the [AccessViolationHandler]
+    /// User defined payload for [`ContextObject::handle_access_violation`]
     pub access_violation_handler_payload: Option<u16>,
 }
 
@@ -643,8 +628,6 @@ impl AlignedMemoryMapping {
 
 /// Common parts of [UnalignedMemoryMapping] and [AlignedMemoryMapping]
 pub struct MemoryMapping {
-    /// Access violation handler
-    access_violation_handler: AccessViolationHandler,
     max_call_depth: i64,
     stack_frame_size: i64,
     /// Executable sbpf_version
@@ -675,30 +658,10 @@ pub enum MemoryMappingType {
 }
 
 impl MemoryMapping {
-    /// Creates a new memory mapping.
+    /// Creates an unitialized memory mapping
     ///
     /// Uses aligned or unaligned memory mapping depending on the value of
     /// `config.aligned_memory_mapping=true`.
-    ///
-    /// # Safety
-    ///
-    /// In addition to the requirements of [`MemoryMapping::new_uninitialized`], the provided
-    /// `access_violation_handler` must return with its [`MemoryRegion`] unmodified, or initialized
-    /// to another equally correct [`MemoryRegion`] as described in the safety invariants for
-    /// `new_uninitialized`.
-    pub unsafe fn new_with_access_violation_handler(
-        regions: Vec<MemoryRegion>,
-        config: &Config,
-        sbpf_version: SBPFVersion,
-        access_violation_handler: AccessViolationHandler,
-    ) -> Result<Self, EbpfError> {
-        let mut mapping =
-            Self::new_uninitialized(regions, config, sbpf_version, access_violation_handler);
-        mapping.initialize()?;
-        Ok(mapping)
-    }
-
-    /// Creates an unitialized memory mapping
     ///
     /// # Safety
     ///
@@ -708,11 +671,15 @@ impl MemoryMapping {
     /// For `MemoryRegion`s marked writable, the memory pointed to by the memory region must accept
     /// arbitrary bytes being overwritten without it resulting in unsoundness (due to e.g. broken
     /// internal type invariants.)
+    ///
+    /// While this mapping is the active mapping of a [`ContextObject`], the
+    /// [`ContextObject::handle_access_violation`] implementation must return with its
+    /// [`MemoryRegion`] unmodified, or set to another [`MemoryRegion`] satisfying the requirements
+    /// above.
     pub unsafe fn new_uninitialized(
         regions: Vec<MemoryRegion>,
         config: &Config,
         sbpf_version: SBPFVersion,
-        access_violation_handler: AccessViolationHandler,
     ) -> Self {
         let ty = if sbpf_version >= SBPFVersion::V4 || config.aligned_memory_mapping {
             MemoryMappingType::Aligned(AlignedMemoryMapping::new_uninitialized(
@@ -728,7 +695,6 @@ impl MemoryMapping {
         };
 
         Self {
-            access_violation_handler: Box::new(access_violation_handler),
             max_call_depth: config.max_call_depth as i64,
             stack_frame_size: config.stack_frame_size as i64,
             sbpf_version,
@@ -737,9 +703,7 @@ impl MemoryMapping {
         }
     }
 
-    /// Creates a new memory mapping for tests and benches.
-    ///
-    /// `access_violation_handler` defaults to a function which always returns an error.
+    /// Creates a new memory mapping.
     ///
     /// # Safety
     ///
@@ -749,12 +713,9 @@ impl MemoryMapping {
         config: &Config,
         sbpf_version: SBPFVersion,
     ) -> Result<Self, EbpfError> {
-        Self::new_with_access_violation_handler(
-            regions,
-            config,
-            sbpf_version,
-            Box::new(default_access_violation_handler),
-        )
+        let mut mapping = Self::new_uninitialized(regions, config, sbpf_version);
+        mapping.initialize()?;
+        Ok(mapping)
     }
 
     /// Map virtual memory to host memory.
@@ -794,7 +755,7 @@ impl MemoryMapping {
     }
 
     /// Loads `size_of::<T>()` bytes at the given guest address without invoking the
-    /// access_violation_handler.
+    /// access violation handler.
     ///
     /// Returns `None` if the access is not allowed. [`Self::load_second_attempt`] may still succeed
     /// and will return an appropriate error for the guest.
@@ -806,7 +767,7 @@ impl MemoryMapping {
         Some(unsafe { ptr::read_unaligned::<T>(buf.ptr().cast()) }.into())
     }
 
-    /// Stores `value` at the given guest address without invoking the access_violation_handler.
+    /// Stores `value` at the given guest address without invoking the access violation handler.
     ///
     /// Returns `true` if store succeeded. [`Self::store_second_attempt`] may still succeed even if
     /// `false` is returned.
@@ -821,7 +782,7 @@ impl MemoryMapping {
         true
     }
 
-    /// Invokes the access_violation_handler of the active mapping, then loads `size_of::<T>()`
+    /// Invokes [`ContextObject::handle_access_violation`], then loads `size_of::<T>()`
     /// bytes at the given guest address.
     #[cold]
     #[inline(never)]
@@ -850,7 +811,7 @@ impl MemoryMapping {
         }
     }
 
-    /// Invokes the access_violation_handler of the active mapping, then stores `value` at the given
+    /// Invokes [`ContextObject::handle_access_violation`], then stores `value` at the given
     /// guest address.
     #[cold]
     #[inline(never)]
@@ -1014,14 +975,7 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
         .get(region_index.saturating_add(1))
         .map_or(u64::MAX, |next_region| next_region.vm_addr)
         .saturating_sub(region.vm_addr);
-    (memory_mapping.access_violation_handler)(
-        context_object,
-        &mut region,
-        max_len,
-        access_type,
-        vm_addr,
-        len,
-    );
+    context_object.handle_access_violation(&mut region, max_len, access_type, vm_addr, len);
     let memory_mapping = unsafe { context_object.active_mapping_ptr().as_mut() };
     if region.host_buffer().is_mutable() || access_type != AccessType::Store {
         if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
@@ -1041,7 +995,8 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
     ))
 }
 
-/// Map virtual memory to host memory and potentially call the [AccessViolationHandler].
+/// Map virtual memory to host memory and potentially call
+/// [`ContextObject::handle_access_violation`].
 ///
 /// This requires the [MemoryMapping] to be mutable and
 /// can cause previously translated addresses to become invalid.
@@ -1922,19 +1877,15 @@ mod test {
 
             let c = Rc::clone(&copied);
             let mut context_object = TestContextObject::new(0);
-            context_object.memory_mapping = unsafe {
-                MemoryMapping::new_with_access_violation_handler(
-                    regions,
-                    &config,
-                    SBPFVersion::V3,
-                    Box::new(move |_, region, _, _, _, _| {
-                        let mut vec = c.borrow_mut();
-                        vec.extend_from_slice(&original);
-                        region.redirect(&raw mut vec[..]);
-                    }),
-                )
-                .unwrap()
-            };
+            context_object.memory_mapping =
+                unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            context_object.access_violation_handler =
+                Some(Box::new(move |_, region, _, _, _, _| {
+                    let mut vec = c.borrow_mut();
+                    vec.extend_from_slice(&original);
+                    // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
+                    unsafe { region.redirect(&raw mut vec[..]) };
+                }));
 
             assert_eq!(
                 map_with_access_violation_handler(
@@ -1978,19 +1929,15 @@ mod test {
 
             let c = Rc::clone(&copied);
             let mut context_object = TestContextObject::new(0);
-            context_object.memory_mapping = unsafe {
-                MemoryMapping::new_with_access_violation_handler(
-                    regions,
-                    &config,
-                    SBPFVersion::V3,
-                    Box::new(move |_, region, _, _, _, _| {
-                        let mut vec = c.borrow_mut();
-                        vec.extend_from_slice(&original);
-                        region.redirect(&raw mut vec[..]);
-                    }),
-                )
-                .unwrap()
-            };
+            context_object.memory_mapping =
+                unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            context_object.access_violation_handler =
+                Some(Box::new(move |_, region, _, _, _, _| {
+                    let mut vec = c.borrow_mut();
+                    vec.extend_from_slice(&original);
+                    // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
+                    unsafe { region.redirect(&raw mut vec[..]) };
+                }));
             let mut vm = EbpfVm::new(
                 loader,
                 *config.enabled_sbpf_versions.end(),
@@ -2061,22 +2008,18 @@ mod test {
 
             let c = Rc::clone(&copied);
             let mut context_object = TestContextObject::new(0);
-            context_object.memory_mapping = unsafe {
-                MemoryMapping::new_with_access_violation_handler(
-                    regions,
-                    &config,
-                    SBPFVersion::V3,
-                    Box::new(move |_, region, _, _, _, _| {
-                        // check that the argument passed to MemoryRegion::new is then passed to the
-                        // callback
-                        assert_eq!(region.access_violation_handler_payload, Some(42));
-                        let mut vec = c.borrow_mut();
-                        vec.extend_from_slice(&original1);
-                        region.redirect(&raw mut vec[..]);
-                    }),
-                )
-                .unwrap()
-            };
+            context_object.memory_mapping =
+                unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+            context_object.access_violation_handler =
+                Some(Box::new(move |_, region, _, _, _, _| {
+                    // check that the argument passed to MemoryRegion::new is then passed to the
+                    // callback
+                    assert_eq!(region.access_violation_handler_payload, Some(42));
+                    let mut vec = c.borrow_mut();
+                    vec.extend_from_slice(&original1);
+                    // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
+                    unsafe { region.redirect(&raw mut vec[..]) };
+                }));
             let mut vm = EbpfVm::new(
                 loader,
                 *config.enabled_sbpf_versions.end(),
@@ -2106,11 +2049,10 @@ mod test {
         let original = [11, 22];
 
         let m = unsafe {
-            MemoryMapping::new_with_access_violation_handler(
+            MemoryMapping::new(
                 vec![MemoryRegion::new(&raw const original, ebpf::MM_REGION_SIZE)],
                 &config,
                 SBPFVersion::V4,
-                Box::new(default_access_violation_handler),
             )
             .unwrap()
         };
@@ -2125,11 +2067,10 @@ mod test {
         let original = [11, 22];
 
         let m = unsafe {
-            MemoryMapping::new_with_access_violation_handler(
+            MemoryMapping::new(
                 vec![MemoryRegion::new(&raw const original, ebpf::MM_REGION_SIZE)],
                 &config,
                 SBPFVersion::V4,
-                Box::new(default_access_violation_handler),
             )
             .unwrap()
         };
@@ -2171,11 +2112,10 @@ mod test {
 
         let mem = [11, 12];
         let mapping = unsafe {
-            MemoryMapping::new_with_access_violation_handler(
+            MemoryMapping::new(
                 vec![MemoryRegion::new(&raw const mem, ebpf::MM_REGION_SIZE)],
                 &config,
                 SBPFVersion::V4,
-                Box::new(default_access_violation_handler),
             )
             .unwrap()
         };

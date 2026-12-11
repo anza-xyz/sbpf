@@ -36,8 +36,7 @@ fn bench_backends(
         &mut context_object,
         stack,
         heap,
-        vec![mem_region],
-        None
+        vec![mem_region]
     );
     let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
     // Each run starts from the same registers, which the backends may leave behind differently.
@@ -299,8 +298,7 @@ fn bench_versions(
             &mut context_object,
             stack,
             heap,
-            vec![mem_region],
-            None
+            vec![mem_region]
         );
         let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
         let (instruction_count, result) = vm.execute_program(

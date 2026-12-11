@@ -15,20 +15,34 @@ use crate::{
     ebpf::{self, HOST_ALIGN},
     elf::Executable,
     error::{EbpfError, ProgramResult},
-    memory_region::{AccessViolationHandler, MemoryMapping, MemoryRegion},
+    memory_region::{AccessType, MemoryMapping, MemoryRegion},
     program::SBPFVersion,
     static_analysis::RegisterTraceEntry,
     vm::{CallFrame, Config, ContextObject, ExecutionMode},
 };
-use std::ptr;
+use std::{fmt, ptr};
+
+/// Callback for `ContextObject::handle_access_violation`.
+pub type TestAccessViolationHandler =
+    Box<dyn FnMut(&mut TestContextObject, &mut MemoryRegion, u64, AccessType, u64, u64)>;
 
 /// Simple instruction meter for testing
-#[derive(Debug)]
 pub struct TestContextObject {
     /// Maximal amount of instructions which still can be executed
     pub remaining: u64,
     /// The memory mapping
     pub memory_mapping: MemoryMapping,
+    /// Invoked by [`ContextObject::handle_access_violation`], if set.
+    pub access_violation_handler: Option<TestAccessViolationHandler>,
+}
+
+impl fmt::Debug for TestContextObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestContextObject")
+            .field("remaining", &self.remaining)
+            .field("memory_mapping", &self.memory_mapping)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for TestContextObject {
@@ -39,6 +53,7 @@ impl Default for TestContextObject {
                 MemoryMapping::new(vec![], &Config::default(), SBPFVersion::Reserved)
             }
             .unwrap(),
+            access_violation_handler: None,
         }
     }
 }
@@ -54,6 +69,21 @@ impl ContextObject for TestContextObject {
 
     fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping> {
         ptr::NonNull::from_mut(&mut self.memory_mapping)
+    }
+
+    fn handle_access_violation(
+        &mut self,
+        region: &mut MemoryRegion,
+        region_max_len: u64,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) {
+        let Some(mut handler) = self.access_violation_handler.take() else {
+            return;
+        };
+        handler(self, region, region_max_len, access_type, vm_addr, len);
+        self.access_violation_handler = Some(handler);
     }
 }
 
@@ -253,7 +283,6 @@ pub fn run_program(
     executable: &Executable<TestContextObject>,
     context_object: &mut TestContextObject,
     additional_regions: Vec<MemoryRegion>,
-    access_violation_handler: Option<AccessViolationHandler>,
     mode: &mut ExecutionMode,
 ) -> ExecutionOutcome {
     let mut call_frames = vec![CallFrame::default(); executable.get_config().max_call_depth];
@@ -263,8 +292,7 @@ pub fn run_program(
         context_object,
         stack,
         heap,
-        additional_regions,
-        access_violation_handler
+        additional_regions
     );
     let (instruction_count, result) = vm.execute_program(executable, mode, &mut call_frames);
     ExecutionOutcome {
@@ -283,7 +311,7 @@ pub fn run_program_with_input(
     input: MemoryRegion,
     mode: &mut ExecutionMode,
 ) -> ExecutionOutcome {
-    run_program(executable, context_object, vec![input], None, mode)
+    run_program(executable, context_object, vec![input], mode)
 }
 
 /// Creates a mock-up MemoryMapping
@@ -292,7 +320,6 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
     stack: &'a mut AlignedMemory<{ HOST_ALIGN }>,
     heap: &'a mut AlignedMemory<{ HOST_ALIGN }>,
     additional_regions: Vec<MemoryRegion>,
-    access_violation_handler: Option<AccessViolationHandler>,
 ) -> Result<MemoryMapping, EbpfError> {
     let config = executable.get_config();
     let sbpf_version = executable.get_sbpf_version();
@@ -305,24 +332,13 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
     .chain(additional_regions)
     .collect();
 
-    Ok(unsafe {
-        if let Some(access_violation_handler) = access_violation_handler {
-            MemoryMapping::new_with_access_violation_handler(
-                regions,
-                config,
-                sbpf_version,
-                access_violation_handler,
-            )?
-        } else {
-            MemoryMapping::new(regions, config, sbpf_version)?
-        }
-    })
+    unsafe { MemoryMapping::new(regions, config, sbpf_version) }
 }
 
 /// Creates a mock-up EbpfVm
 #[macro_export]
 macro_rules! create_vm {
-    ($vm_name:ident, $verified_executable:expr, $context_object:expr, $stack:ident, $heap:ident, $additional_regions:expr, $access_violation_handler:expr) => {
+    ($vm_name:ident, $verified_executable:expr, $context_object:expr, $stack:ident, $heap:ident, $additional_regions:expr) => {
         let mut $stack = $crate::aligned_memory::AlignedMemory::zero_filled(
             $verified_executable.get_config().stack_size(),
         );
@@ -333,7 +349,6 @@ macro_rules! create_vm {
             &mut $stack,
             &mut $heap,
             $additional_regions,
-            $access_violation_handler,
         )
         .unwrap();
 
