@@ -200,8 +200,12 @@ pub trait ContextObject {
     fn consume(&mut self, amount: u64);
     /// Get the number of remaining instructions allowed
     fn get_remaining(&self) -> u64;
-    /// Return a mutable pointer to the active MemoryMapping
-    fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping>;
+    /// Return the active MemoryMapping
+    ///
+    /// The JIT caches the returned mapping for the duration of the program execution, so the
+    /// active mapping must not change during it (e.g. in built-in functions or the access violation
+    /// handler.) This is checked with a `debug_assert!`.
+    fn active_mapping(&mut self) -> &mut MemoryMapping;
     /// Called when an access to `region` of the active [`MemoryMapping`] is not allowed, before
     /// an access violation is raised.
     ///
@@ -489,7 +493,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                     }
                     cfg_select! {
                         all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64") => {
-                            self.memory_mapping = self.context().active_mapping_ptr().as_ptr();
+                            self.memory_mapping = self.context().active_mapping();
                             let registers = self.registers;
                             compiled_program.invoke(executable.get_config(), self, registers);
                             break 'execute;
@@ -568,14 +572,10 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
     // Intentionally not public. Users are expected to store their memory mapping inside – and
     // access from – C.
     pub(crate) fn memory(&mut self) -> &mut MemoryMapping {
-        // SAFETY: The `ContextObject::active_mapping_ptr` contract requires the returned pointer
-        // to be valid for as long as the context object is. The returned reference is tied to
-        // `&mut self`, which also borrows the context object.
-        //
-        // Note: the pointer is derived anew on every call rather than cached in
-        // `Self::memory_mapping` so that it is always a child of the context object pointer and is
-        // not invalidated by any intervening `&mut C` obtained via `EbpfVm::context`.
-        unsafe { self.context().active_mapping_ptr().as_mut() }
+        // Note: this is derived anew on every call rather than taken from `Self::memory_mapping`,
+        // as that pointer would be invalidated by any intervening `&mut C` obtained via
+        // `EbpfVm::context`.
+        self.context().active_mapping()
     }
 }
 
@@ -613,6 +613,11 @@ impl<C: ContextObject> EncryptedHostAddressToEbpfVm<C> {
         let remaining = vm.context().get_remaining();
         debug_assert!(remaining <= MAX_INSTRUCTION_METER);
         vm.previous_instruction_meter = remaining;
+        debug_assert!(
+            vm.memory_mapping.is_null()
+                || ptr::eq(vm.memory_mapping, vm.context().active_mapping()),
+            "the active memory mapping must not change during JIT execution"
+        );
         result
     }
 }
@@ -636,7 +641,7 @@ mod tests {
         program::{BuiltinProgram, SBPFVersion},
         vm::{Config, ContextObject, RuntimeEnvironmentSlot},
     };
-    use std::{ptr::NonNull, sync::Arc};
+    use std::sync::Arc;
 
     #[test]
     fn test_runtime_environment_slots() {
@@ -648,8 +653,8 @@ mod tests {
             fn get_remaining(&self) -> u64 {
                 todo!()
             }
-            fn active_mapping_ptr(&mut self) -> NonNull<MemoryMapping> {
-                NonNull::from_mut(&mut self.0)
+            fn active_mapping(&mut self) -> &mut MemoryMapping {
+                &mut self.0
             }
         }
         let version = SBPFVersion::V4;

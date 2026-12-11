@@ -67,7 +67,8 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         k: stack_check_k,
         switch: stack_check_switch,
     } = fast_stack_access(vm, config, version);
-    let memory = vm.context().active_mapping_ptr().as_ptr();
+    let memory: *mut MemoryMapping = vm.context().active_mapping();
+    vm.memory_mapping = memory;
     let mut frame = Frame {
         vm: std::ptr::from_mut(vm).cast(),
         memory,
@@ -317,7 +318,7 @@ pub(super) struct Frame {
     pub(super) stack_check_switch: u64,
     /// The [`EbpfVm`].
     pub(super) vm: *mut u8,
-    /// The [`ContextObject::active_mapping_ptr`] at the time of entry.
+    /// An inline copy of [`EbpfVm::memory_mapping`].
     ///
     /// This allows memory operations reference this field directly without having to suffer a
     /// dependent-load through the `vm` field.
