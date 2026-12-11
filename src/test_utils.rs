@@ -296,14 +296,26 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
 ) -> Result<MemoryMapping, EbpfError> {
     let config = executable.get_config();
     let sbpf_version = executable.get_sbpf_version();
-    let regions: Vec<MemoryRegion> = vec![
-        executable.get_ro_region(),
-        MemoryRegion::new(&raw mut *stack.as_slice_mut(), ebpf::MM_STACK_START),
-        MemoryRegion::new(&raw mut *heap.as_slice_mut(), ebpf::MM_HEAP_START),
-    ]
-    .into_iter()
-    .chain(additional_regions)
-    .collect();
+    let readonly_region = executable.get_ro_region();
+
+    let regions: Vec<MemoryRegion> =
+        IntoIterator::into_iter(if sbpf_version.enable_lower_rodata_vaddr() {
+            [
+                readonly_region,
+                MemoryRegion::new(&[0u8; 0] as *const [u8], ebpf::MM_BYTECODE_START),
+            ]
+        } else {
+            [
+                MemoryRegion::new(&[0u8; 0] as *const [u8], ebpf::MM_RODATA_START),
+                readonly_region,
+            ]
+        })
+        .chain(IntoIterator::into_iter([
+            MemoryRegion::new(&raw mut *stack.as_slice_mut(), ebpf::MM_STACK_START),
+            MemoryRegion::new(&raw mut *heap.as_slice_mut(), ebpf::MM_HEAP_START),
+        ]))
+        .chain(additional_regions)
+        .collect();
 
     Ok(unsafe {
         if let Some(access_violation_handler) = access_violation_handler {
