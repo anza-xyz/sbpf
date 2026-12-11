@@ -225,6 +225,18 @@ pub struct MemoryRegion {
     pub access_violation_handler_payload: Option<u16>,
 }
 
+/// Offsets of fields inside [MemoryRegion]
+pub enum MemoryRegionField {
+    /// MemoryRegion::host.mutable()
+    WritableFlag = mem::offset_of!(MemoryRegion, host) as isize,
+    /// MemoryRegion::host.ptr()
+    HostAddress = 8,
+    /// MemoryRegion::host.len()
+    Length = 16,
+    /// MemoryRegion::vm_addr
+    VmAddress = mem::offset_of!(MemoryRegion, vm_addr) as isize,
+}
+
 impl MemoryRegion {
     /// Create a VM memory region with host `address` pointing to a `len` bytes of data.
     ///
