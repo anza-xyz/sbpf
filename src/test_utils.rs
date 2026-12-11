@@ -53,7 +53,7 @@ impl ContextObject for TestContextObject {
     }
 
     fn active_mapping_ptr(&mut self) -> ptr::NonNull<MemoryMapping> {
-        ptr::NonNull::from_ref(&self.memory_mapping)
+        ptr::NonNull::from_mut(&mut self.memory_mapping)
     }
 }
 
