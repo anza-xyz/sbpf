@@ -1610,8 +1610,6 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     8 => MemoryMapping::load_first_attempt::<u64> as *const u8 as i64,
                     _ => unreachable!()
                 };
-                self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
-                self.emit_ins(X86Instruction::push(REGISTER_MAP[0], None));
                 self.emit_rust_call(Value::Constant64(load, false), &[
                     Argument { index: 1, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
                     Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
@@ -1637,7 +1635,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             } else { // AccessType::Store
                 if *anchor_base == 8 {
                     // Second half of emit_sanitized_load_immediate(stack_slot_of_value_to_store, constant)
-                    self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, lower_key, Some(X86IndirectAccess::OffsetIndexShift(8, RSP, 0))));
+                    self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, RSP, lower_key, Some(X86IndirectAccess::OffsetIndexShift(24, RSP, 0))));
                 }
                 let store = match len {
                     1 => MemoryMapping::store_first_attempt::<u8> as *const u8 as i64,
@@ -1646,8 +1644,6 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     8 => MemoryMapping::store_first_attempt::<u64> as *const u8 as i64,
                     _ => unreachable!()
                 };
-                self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
-                self.emit_ins(X86Instruction::push(REGISTER_MAP[0], None));
                 self.emit_rust_call(Value::Constant64(store, false), &[
                     Argument { index: 2, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
                     Argument { index: 1, value: Value::RegisterIndirect(RSP, 96, false) },
@@ -1690,6 +1686,8 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             self.emit_ins(X86Instruction::conditional_jump_immediate(0x86, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
             // skip over the two slots pushed by the caller, we'll pop them before returning
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, 24, None)); // RSP -= 24
+            self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
+            self.emit_ins(X86Instruction::push(REGISTER_MAP[0], None));
             self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 5)));
         }
     }
