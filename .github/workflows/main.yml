@@ -24,6 +24,27 @@ jobs:
       - run: rustup update --no-self-update
       - run: find . -name Cargo.toml | xargs -I'Cargo.toml' cargo fmt --all --manifest-path Cargo.toml -- --check
 
+  wasm:
+    name: WebAssembly
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-Dwarnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: rustup update --no-self-update
+      - run: rustup target add wasm32-wasip2
+      # To update a tool version bump the hash here as needed.
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # 2.90.19
+        with:
+          tool: cargo-hack
+      # A 32-bit target without `mmap`. wasm32-unknown-unknown would also need a `getrandom`
+      # backend, which is up to the application.
+      - run: cargo check --locked --target wasm32-wasip2
+      # The crate is its own dev-dependency, which turns the default features back on under
+      # `--no-default-features`, so remove dev-dependencies first.
+      # NOTE: command below modifies `Cargo.toml` files, so run last.
+      - run: cargo hack --remove-dev-deps check --no-default-features --target wasm32-wasip2
+
   clippy:
     name: Clippy
     runs-on: ${{ matrix.os }}
@@ -129,6 +150,7 @@ jobs:
     name: CI Status
     needs:
       - fmt
+      - wasm
       - clippy
       - test
       - coverage
