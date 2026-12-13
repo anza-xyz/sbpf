@@ -226,6 +226,9 @@ pub struct MemoryRegion {
 }
 
 /// Offsets of fields inside [MemoryRegion]
+///
+/// Only available on 64-bit hosts, where the fields of `host` are at these offsets.
+#[cfg(target_pointer_width = "64")]
 pub enum MemoryRegionField {
     /// MemoryRegion::host.mutable()
     WritableFlag = mem::offset_of!(MemoryRegion, host) as isize,
