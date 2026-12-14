@@ -151,7 +151,7 @@ impl HostBuffer {
     /// Subslice this host buffer with the provided range.
     #[inline]
     pub fn get(self, range: std::ops::Range<usize>) -> Option<Self> {
-        if range.end > self.len() {
+        if range.start > range.end || range.end > self.len() {
             return None;
         }
         let new_len = range.len();
@@ -1194,6 +1194,57 @@ mod test {
             Some(HostBuffer::Immutable(&raw const mem[7..]))
         );
         assert_eq!(region.vm_to_host_buffer(u64::MAX - 8, 1), None);
+    }
+
+    #[test]
+    fn test_host_buffer_get() {
+        let mem = [0u8; 4];
+        let buf = HostBuffer::Immutable(&raw const mem[..]);
+        assert_eq!(buf.get(0..4), Some(buf));
+        assert_eq!(
+            buf.get(1..3),
+            Some(HostBuffer::Immutable(&raw const mem[1..3]))
+        );
+        assert_eq!(
+            buf.get(2..2),
+            Some(HostBuffer::Immutable(&raw const mem[2..2]))
+        );
+        assert_eq!(
+            buf.get(4..4),
+            Some(HostBuffer::Immutable(&raw const mem[4..]))
+        );
+        assert_eq!(buf.get(0..5), None);
+        assert_eq!(buf.get(5..5), None);
+
+        let mut mem = [0u8; 4];
+        let buf = HostBuffer::Mutable(&raw mut mem[..]);
+        assert_eq!(buf.get(1..3), Some(HostBuffer::Mutable(&raw mut mem[1..3])));
+        assert_eq!(buf.get(0..5), None);
+    }
+
+    #[test]
+    fn test_host_buffer_get_reversed_range() {
+        let mem = [0u8; 4];
+        let buf = HostBuffer::Immutable(&raw const mem[..]);
+        // `start > end`, with `end` in bounds and `start` in bounds.
+        assert_eq!(buf.get(Range { start: 3, end: 1 }), None);
+        // `start > end`, with `start` past the end of the buffer.
+        assert_eq!(buf.get(Range { start: 6, end: 0 }), None);
+        assert_eq!(
+            buf.get(Range {
+                start: usize::MAX,
+                end: 0
+            }),
+            None
+        );
+
+        let mut mem = [0u8; 4];
+        let buf = HostBuffer::Mutable(&raw mut mem[..]);
+        assert_eq!(buf.get(Range { start: 3, end: 1 }), None);
+        assert_eq!(buf.get(Range { start: 6, end: 0 }), None);
+
+        let empty = MemoryRegion::new_empty(0).host_buffer();
+        assert_eq!(empty.get(Range { start: 1, end: 0 }), None);
     }
 
     #[test]
