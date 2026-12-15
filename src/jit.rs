@@ -1696,7 +1696,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             };
             // Derive MemoryRegion pointer from upper 32 bit of access vm address
             self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_MAP[0], X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping)))); // R0 = &MemoryMapping
-            let regions_offset = if self.executable.get_sbpf_version() == crate::program::SBPFVersion::V4 {
+            let regions_offset = if self.executable.get_sbpf_version() >= crate::program::SBPFVersion::V4 || self.config.aligned_memory_mapping {
                 4 * std::mem::size_of::<u64>() // offset_of!(MemoryMappingType::Aligned(AlignedMemoryMapping), regions)
             } else {
                 2 * std::mem::size_of::<u64>() // offset_of!(MemoryMappingType::Unaligned(UnalignedMemoryMapping), regions)
