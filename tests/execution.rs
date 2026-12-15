@@ -1222,6 +1222,34 @@ fn test_ldxh_same_reg() {
 }
 
 #[test]
+fn test_aligned_memory_mapping_pre_v4() {
+    for version in [
+        SBPFVersion::V0,
+        SBPFVersion::V1,
+        SBPFVersion::V2,
+        SBPFVersion::V3,
+    ] {
+        let config = Config {
+            enabled_sbpf_versions: version..=version,
+            aligned_memory_mapping: true,
+            ..Config::default()
+        };
+        let mut input = [0x2a, 0x00];
+        test_interpreter_and_jit_asm!(
+            "
+            add64 r10, 0
+            stb [r1+1], 0x11
+            ldxh r0, [r1]
+            exit",
+            config,
+            &raw mut input,
+            TestContextObject::new(4),
+            ProgramResult::Ok(0x112a),
+        );
+    }
+}
+
+#[test]
 fn test_err_ldxdw_oob() {
     let input = [
         0xaa, 0xbb, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, //
