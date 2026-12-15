@@ -154,7 +154,7 @@ impl HostBuffer {
         if range.end > self.len() {
             return None;
         }
-        let new_len = range.len();
+        let new_len = range.end.checked_sub(range.start)?;
         unsafe {
             // SAFETY:
             //
@@ -1194,6 +1194,20 @@ mod test {
             Some(HostBuffer::Immutable(&raw const mem[7..]))
         );
         assert_eq!(region.vm_to_host_buffer(u64::MAX - 8, 1), None);
+    }
+
+    #[test]
+    #[allow(clippy::reversed_empty_ranges)]
+    fn test_host_buffer_get() {
+        let mem = [0u8; 4];
+        let buf = HostBuffer::Immutable(&raw const mem[..]);
+        assert_eq!(
+            buf.get(1..3),
+            Some(HostBuffer::Immutable(&raw const mem[1..3]))
+        );
+        // A reversed range must not produce a subslice, even if `start` is out of bounds.
+        assert_eq!(buf.get(3..1), None);
+        assert_eq!(buf.get(6..0), None);
     }
 
     #[test]
