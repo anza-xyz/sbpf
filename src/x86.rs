@@ -270,7 +270,7 @@ impl X86Instruction {
             first_operand: opcode_extension,
             second_operand: destination as u8,
             immediate_size: match opcode {
-                0xc1 => OperandSize::S8,
+                0x6b | 0x80 | 0xc1 => OperandSize::S8,
                 0x81 => OperandSize::S32,
                 0xf7 if opcode_extension == 0 => OperandSize::S32,
                 0xd3 | 0xf7 => OperandSize::S0,
