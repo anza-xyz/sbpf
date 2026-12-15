@@ -1707,7 +1707,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             self.emit_ins(X86Instruction::conditional_jump_immediate(0x87, self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 6)));
             self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, REGISTER_SCRATCH, REGISTER_MAP[0], None)); // R0 = &MemoryMapping.regions[index]
             if *anchor_base != 0 { // AccessType::Store
-                self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S64, REGISTER_MAP[0], 0, Some(X86IndirectAccess::Offset(MemoryRegionField::WritableFlag as i32)))); // MemoryMapping.regions[index].writable_flag == 0
+                self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S8, REGISTER_MAP[0], 0, Some(X86IndirectAccess::Offset(MemoryRegionField::WritableFlag as i32)))); // MemoryMapping.regions[index].writable_flag == 0
                 self.emit_ins(X86Instruction::conditional_jump_immediate(0x84, self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 6)));
             }
             // Inlined MemoryRegion::vm_to_host()

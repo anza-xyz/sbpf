@@ -99,6 +99,7 @@ unsafe impl<T: VmExposableMut, const N: usize> HostMemoryObject for *mut [T; N] 
 
 /// Either mutable or immutable slice, returned by [`MemoryRegion::host_buffer`].
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
+#[repr(u64)]
 pub enum HostBuffer {
     /// The `MemoryRegion` is read-only.
     Immutable(*const [u8]),
