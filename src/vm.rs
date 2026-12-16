@@ -333,8 +333,10 @@ pub enum RuntimeEnvironmentSlot {
 /// let stack_len = stack.len();
 /// let mut heap = AlignedMemory::<{ebpf::HOST_ALIGN}>::with_capacity(0);
 ///
+/// let [rodata_region, bytecode_region] = executable.get_ro_regions();
 /// let regions: Vec<MemoryRegion> = vec![
-///     executable.get_ro_region(),
+///     rodata_region,
+///     bytecode_region,
 ///     MemoryRegion::new(&mut stack, ebpf::MM_STACK_START),
 ///     MemoryRegion::new(&mut heap, ebpf::MM_HEAP_START),
 ///     MemoryRegion::new(&raw mut mem, ebpf::MM_INPUT_START),

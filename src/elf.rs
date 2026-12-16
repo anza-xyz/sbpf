@@ -370,6 +370,19 @@ impl<C: ContextObject> Executable<C> {
         get_ro_region(&self.ro_section, self.elf_bytes.as_slice())
     }
 
+    /// Get the memory regions for the rodata and bytecode, in the order of their guest addresses.
+    ///
+    /// The merged readonly section is in one of them depending on the SBPF version, the other is
+    /// empty.
+    pub fn get_ro_regions(&self) -> [MemoryRegion; 2] {
+        let ro_region = self.get_ro_region();
+        if self.sbpf_version.enable_lower_rodata_vaddr() {
+            [ro_region, MemoryRegion::new_empty(ebpf::MM_BYTECODE_START)]
+        } else {
+            [MemoryRegion::new_empty(ebpf::MM_RODATA_START), ro_region]
+        }
+    }
+
     /// Get the entry point offset into the text section
     pub fn get_entrypoint_instruction_offset(&self) -> usize {
         self.entry_pc
