@@ -10,8 +10,14 @@ use crate::{
     program::SBPFVersion,
     vm::{ContextObject, DynamicAnalysis},
 };
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 use rustc_demangle::demangle;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Register state recorded after executing one instruction
 ///
@@ -37,13 +43,13 @@ impl Default for TopologicalIndex {
 }
 
 impl Ord for TopologicalIndex {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         (self.scc_id.cmp(&other.scc_id)).then(self.discovery.cmp(&other.discovery))
     }
 }
 
 impl PartialOrd for TopologicalIndex {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -58,7 +64,7 @@ pub struct CfgNode {
     /// Successors which the end of this basic block can jump to
     pub destinations: Vec<usize>,
     /// Range of the instructions belonging to this basic block
-    pub instructions: std::ops::Range<usize>,
+    pub instructions: core::ops::Range<usize>,
     /// Topological index
     pub topo_index: TopologicalIndex,
     /// Immediate dominator (the last control flow junction)
@@ -200,7 +206,7 @@ impl<'a> Analysis<'a> {
         let mut result = Self {
             // Removes the generic ContextObject which is safe because we are not going to execute the program
             executable: unsafe {
-                std::mem::transmute::<&Executable<C>, &Executable<DummyContextObject>>(executable)
+                core::mem::transmute::<&Executable<C>, &Executable<DummyContextObject>>(executable)
             },
             instructions,
             functions,
@@ -351,7 +357,7 @@ impl<'a> Analysis<'a> {
         }
         {
             let mut cfg_nodes = BTreeMap::new();
-            std::mem::swap(&mut self.cfg_nodes, &mut cfg_nodes);
+            core::mem::swap(&mut self.cfg_nodes, &mut cfg_nodes);
             let mut cfg_nodes = cfg_nodes
                 .into_iter()
                 .filter(|(cfg_node_start, _cfg_node)| {
@@ -364,19 +370,19 @@ impl<'a> Analysis<'a> {
                     }
                 })
                 .collect();
-            std::mem::swap(&mut self.cfg_nodes, &mut cfg_nodes);
+            core::mem::swap(&mut self.cfg_nodes, &mut cfg_nodes);
             for cfg_edge in cfg_edges.values_mut() {
                 cfg_edge
                     .1
                     .retain(|destination| self.cfg_nodes.contains_key(destination));
             }
             let mut functions = BTreeMap::new();
-            std::mem::swap(&mut self.functions, &mut functions);
+            core::mem::swap(&mut self.functions, &mut functions);
             let mut functions = functions
                 .into_iter()
                 .filter(|(function_start, _)| self.cfg_nodes.contains_key(function_start))
                 .collect();
-            std::mem::swap(&mut self.functions, &mut functions);
+            core::mem::swap(&mut self.functions, &mut functions);
         }
         {
             let mut instruction_index = 0;
@@ -549,7 +555,7 @@ impl<'a> Analysis<'a> {
     /// Iterates over the cfg_nodes while providing the PC range of the function they belong to.
     pub fn iter_cfg_by_function(
         &self,
-    ) -> impl Iterator<Item = (std::ops::Range<usize>, usize, &CfgNode)> + '_ {
+    ) -> impl Iterator<Item = (core::ops::Range<usize>, usize, &CfgNode)> + '_ {
         let mut function_iter = self.functions.keys().peekable();
         let mut function_start = *function_iter.next().unwrap();
         self.cfg_nodes
@@ -584,8 +590,8 @@ impl<'a> Analysis<'a> {
             output: &mut W,
             dynamic_analysis: Option<&DynamicAnalysis>,
             analysis: &Analysis,
-            function_range: std::ops::Range<usize>,
-            alias_nodes: &mut HashSet<usize>,
+            function_range: core::ops::Range<usize>,
+            alias_nodes: &mut BTreeSet<usize>,
             cfg_node_start: usize,
         ) -> std::io::Result<()> {
             let cfg_node = &analysis.cfg_nodes[&cfg_node_start];
@@ -657,7 +663,7 @@ impl<'a> Analysis<'a> {
             } else {
                 self.instructions.last().unwrap().ptr + 1
             };
-            let mut alias_nodes = HashSet::new();
+            let mut alias_nodes = BTreeSet::new();
             writeln!(output, "  subgraph cluster_{} {{", *function_start)?;
             writeln!(
                 output,
@@ -892,13 +898,13 @@ impl<'a> Analysis<'a> {
                 .topo_index
                 .cmp(&self.cfg_nodes[&b].topo_index)
             {
-                std::cmp::Ordering::Greater => {
+                core::cmp::Ordering::Greater => {
                     b = self.cfg_nodes[&b].dominator_parent;
                 }
-                std::cmp::Ordering::Less => {
+                core::cmp::Ordering::Less => {
                     a = self.cfg_nodes[&a].dominator_parent;
                 }
-                std::cmp::Ordering::Equal => unreachable!(),
+                core::cmp::Ordering::Equal => unreachable!(),
             }
         }
         b
@@ -956,12 +962,12 @@ impl<'a> Analysis<'a> {
     pub fn intra_basic_block_data_flow(
         &mut self,
         sbpf_version: SBPFVersion,
-    ) -> BTreeMap<usize, HashMap<DataResource, usize>> {
+    ) -> BTreeMap<usize, BTreeMap<DataResource, usize>> {
         fn bind(
             state: &mut (
                 usize,
                 BTreeMap<DfgNode, BTreeSet<DfgEdge>>,
-                HashMap<DataResource, usize>,
+                BTreeMap<DataResource, usize>,
             ),
             insn: &ebpf::Insn,
             is_output: bool,
@@ -988,7 +994,7 @@ impl<'a> Analysis<'a> {
                 state.2.insert(resource, insn.ptr);
             }
         }
-        let mut state = (0, BTreeMap::new(), HashMap::new());
+        let mut state = (0, BTreeMap::new(), BTreeMap::new());
         let data_dependencies = self
             .cfg_nodes
             .iter()
@@ -1243,8 +1249,8 @@ impl<'a> Analysis<'a> {
                         _ => {}
                     }
                 }
-                let mut deps = HashMap::new();
-                std::mem::swap(&mut deps, &mut state.2);
+                let mut deps = BTreeMap::new();
+                core::mem::swap(&mut deps, &mut state.2);
                 (*basic_block_start, deps)
             })
             .collect();
@@ -1255,7 +1261,7 @@ impl<'a> Analysis<'a> {
     /// Connect the dependencies inbetween the basic blocks
     pub fn inter_basic_block_data_flow(
         &mut self,
-        basic_block_outputs: BTreeMap<usize, HashMap<DataResource, usize>>,
+        basic_block_outputs: BTreeMap<usize, BTreeMap<DataResource, usize>>,
     ) {
         let mut continue_propagation = true;
         while continue_propagation {
@@ -1269,7 +1275,7 @@ impl<'a> Analysis<'a> {
                 }
                 let basic_block = &self.cfg_nodes[basic_block_start];
                 let mut edges = BTreeSet::new();
-                std::mem::swap(
+                core::mem::swap(
                     self.dfg_forward_edges
                         .get_mut(&DfgNode::PhiNode(*basic_block_start))
                         .unwrap(),
@@ -1310,7 +1316,7 @@ impl<'a> Analysis<'a> {
                         continue_propagation = true;
                     }
                 }
-                std::mem::swap(reflective_edges, &mut edges);
+                core::mem::swap(reflective_edges, &mut edges);
             }
         }
         for (basic_block_start, basic_block) in self.cfg_nodes.iter() {
