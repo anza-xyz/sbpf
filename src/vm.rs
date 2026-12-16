@@ -341,7 +341,7 @@ pub enum RuntimeEnvironmentSlot {
 /// ];
 ///;
 /// context_object.memory_mapping = unsafe {
-///     MemoryMapping::new(regions, executable.get_config(), sbpf_version).unwrap()
+///     MemoryMapping::from_regions(regions, executable.get_config(), sbpf_version).unwrap()
 /// };
 ///
 /// let mut vm = EbpfVm::new(loader, sbpf_version, &mut context_object, stack_len);
@@ -676,8 +676,7 @@ mod tests {
         }
         let version = SBPFVersion::V4;
         let config = Config::default();
-        let mut context_object =
-            unsafe { DummyContextObject(MemoryMapping::new(vec![], &config, version).unwrap()) };
+        let mut context_object = DummyContextObject(MemoryMapping::new(0, &config, version));
         let env = super::EbpfVm::new(
             Arc::new(BuiltinProgram::new_mock()),
             version,

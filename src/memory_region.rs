@@ -412,7 +412,7 @@ impl AlignedMemoryMapping {
     ///
     /// # Safety
     ///
-    /// Refer to [`MemoryMapping::new_uninitialized`].
+    /// Refer to [`MemoryMapping::get_regions_mut`].
     pub unsafe fn new(regions: Vec<MemoryRegion>, region_size: usize) -> Result<Self, EbpfError> {
         let mut mapping = Self::new_uninitialized(regions, region_size);
         mapping.initialize()?;
@@ -423,7 +423,7 @@ impl AlignedMemoryMapping {
     ///
     /// # Safety
     ///
-    /// Refer to [`MemoryMapping::new_uninitialized`].
+    /// Refer to [`MemoryMapping::get_regions_mut`].
     pub unsafe fn new_uninitialized(regions: Vec<MemoryRegion>, region_size: usize) -> Self {
         debug_assert!(region_size.is_multiple_of(2));
         let virtual_address_bits = region_size.trailing_zeros();
@@ -481,7 +481,7 @@ impl AlignedMemoryMapping {
     ///
     /// # Safety
     ///
-    /// Refer to [`MemoryMapping::new_uninitialized`].
+    /// Refer to [`MemoryMapping::get_regions_mut`].
     #[inline(always)]
     pub unsafe fn replace_region(
         &mut self,
@@ -543,50 +543,46 @@ impl MemoryMapping {
     )]
     pub(crate) const REGIONS_OFFSET: usize = mem::offset_of!(MemoryMapping, regions);
 
-    /// Creates an unitialized memory mapping
+    /// Creates an initialized mapping of `len` empty regions.
     ///
-    /// # Safety
-    ///
-    /// The memory pointed to by the [`MemoryRegion`]s must point to a valid object live for the
-    /// duration of this `MemoryMapping`.
-    ///
-    /// For `MemoryRegion`s marked writable, the memory pointed to by the memory region must accept
-    /// arbitrary bytes being overwritten without it resulting in unsoundness (due to e.g. broken
-    /// internal type invariants.)
-    ///
-    /// While this mapping is the active mapping of a [`ContextObject`], the
-    /// [`ContextObject::handle_access_violation`] implementation must return with its
-    /// [`MemoryRegion`] unmodified, or set to another [`MemoryRegion`] satisfying the requirements
-    /// above.
-    pub unsafe fn new_uninitialized(
-        regions: Vec<MemoryRegion>,
-        config: &Config,
-        sbpf_version: SBPFVersion,
-    ) -> Self {
-        let number_of_regions = regions.len();
-        Self {
+    /// Each region is placed at the start of their corresponding aligned slot.
+    pub fn new(len: usize, config: &Config, sbpf_version: SBPFVersion) -> Self {
+        debug_assert!(config.aligned_region_size.is_power_of_two());
+        let virtual_address_bits = config.aligned_region_size.trailing_zeros();
+        let regions = (0..len)
+            .map(|index| MemoryRegion::new_empty((index as u64).wrapping_shl(virtual_address_bits)))
+            .collect::<Box<[_]>>();
+        let mut mapping = Self {
+            initialized: true,
+            sbpf_version,
             max_call_depth: config.max_call_depth as i64,
             stack_frame_size: config.stack_frame_size as i64,
-            sbpf_version,
-            initialized: false,
             cache: UnsafeCell::new(MappingCache::new()),
-            region_index_lookup: vec![0; number_of_regions].into_boxed_slice(),
-            region_addresses: vec![0; number_of_regions].into_boxed_slice(),
-            regions: regions.into_boxed_slice(),
-        }
+            region_index_lookup: vec![0; len].into_boxed_slice(),
+            region_addresses: vec![0; len].into_boxed_slice(),
+            regions,
+        };
+        // The regions are sorted and do not overlap by construction.
+        mapping.construct_eytzinger_order(0, 0);
+        mapping
     }
 
-    /// Creates a new memory mapping.
+    /// Creates a mapping of `regions`.
+    ///
+    /// This is a convenience wrapper over [`Self::new`], with the regions set to `regions`.
+    /// The produced `MemoryMapping` is `initialized` and can be used right away.
     ///
     /// # Safety
     ///
-    /// Refer to [`MemoryMapping::new_uninitialized`].
-    pub unsafe fn new(
+    /// Refer to [`Self::get_regions_mut`].
+    pub unsafe fn from_regions(
         regions: Vec<MemoryRegion>,
         config: &Config,
         sbpf_version: SBPFVersion,
     ) -> Result<Self, EbpfError> {
-        let mut mapping = Self::new_uninitialized(regions, config, sbpf_version);
+        let mut mapping = Self::new(regions.len(), config, sbpf_version);
+        // SAFETY: contract delegated to caller.
+        unsafe { mapping.get_regions_mut().clone_from_slice(&regions) }
         mapping.initialize()?;
         Ok(mapping)
     }
@@ -763,9 +759,22 @@ impl MemoryMapping {
     /// Returns the [`MemoryRegion`]s as mutable.
     ///
     /// Modifying the regions might break the initialization constraints, so this function
-    /// uninitializes the mapping. The memory mappings must be initialized
-    /// again with [`Self::initialize`] before further use.
-    pub fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
+    /// uninitializes the mapping. [`Self::initialize`] must be called again before further use.
+    ///
+    /// # Safety
+    ///
+    /// The memory pointed to by the [`MemoryRegion`]s must point to a valid object live for the
+    /// duration of this `MemoryMapping`.
+    ///
+    /// For `MemoryRegion`s marked writable, the memory pointed to by the memory region must accept
+    /// arbitrary bytes being overwritten without it resulting in unsoundness (due to e.g. broken
+    /// internal type invariants.)
+    ///
+    /// While this mapping is the active mapping of a [`ContextObject`], the
+    /// [`ContextObject::handle_access_violation`] implementation must return with its
+    /// [`MemoryRegion`] unmodified, or set to another [`MemoryRegion`] satisfying the requirements
+    /// above.
+    pub unsafe fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
         self.initialized = false;
         &mut self.regions
     }
@@ -774,7 +783,7 @@ impl MemoryMapping {
     ///
     /// # Safety
     ///
-    /// Refer to [`MemoryMapping::new_uninitialized`].
+    /// Refer to [`MemoryMapping::get_regions_mut`].
     #[inline(always)]
     pub unsafe fn replace_region(
         &mut self,
@@ -1060,7 +1069,8 @@ mod test {
                 aligned_memory_mapping,
                 ..Config::default()
             };
-            let m = unsafe { MemoryMapping::new(vec![], &config, SBPFVersion::V3) }.unwrap();
+            let m =
+                unsafe { MemoryMapping::from_regions(vec![], &config, SBPFVersion::V3) }.unwrap();
             assert_error!(
                 m.map(AccessType::Load, ebpf::MM_REGION_SIZE, 8),
                 "AccessViolation"
@@ -1123,7 +1133,7 @@ mod test {
         let mem2 = [5, 6];
         assert_error!(
             unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(&raw const mem1, ebpf::MM_REGION_SIZE),
                         MemoryRegion::new(
@@ -1138,7 +1148,7 @@ mod test {
             "InvalidMemoryRegion(1)"
         );
         assert!(unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE + mem1.len() as u64),
@@ -1161,7 +1171,7 @@ mod test {
         let mem3 = [33];
         let mem4 = [44, 44];
         let m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw mut mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE + mem1.len() as u64),
@@ -1257,7 +1267,7 @@ mod test {
         let mut mem1 = [0xFF; 4];
         let mem2 = [0xDD; 4];
         let m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw mut mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE + 4),
@@ -1331,7 +1341,7 @@ mod test {
         let mem1 = [0x11, 0x22];
         let mem2 = [0x33];
         let mut m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE + mem1.len() as u64),
@@ -1359,7 +1369,7 @@ mod test {
         let mut mem1 = [0xff, 0xff];
         let mut mem2 = [0xff];
         let mut m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw mut mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw mut mem2, ebpf::MM_REGION_SIZE + mem1.len() as u64),
@@ -1388,7 +1398,7 @@ mod test {
 
         let mut mem1 = [0xFF];
         let mut m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw mut mem1, ebpf::MM_REGION_SIZE)],
                 &config,
                 SBPFVersion::V3,
@@ -1405,7 +1415,7 @@ mod test {
         let mut mem1 = [0xFF; 4];
         let mut mem2 = [0xDD; 4];
         let mut m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw mut mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw mut mem2, ebpf::MM_REGION_SIZE + 4),
@@ -1427,7 +1437,7 @@ mod test {
 
         let mem1 = [0xff];
         let mut m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw const mem1, ebpf::MM_REGION_SIZE)],
                 &config,
                 SBPFVersion::V3,
@@ -1445,7 +1455,7 @@ mod test {
         let mem1 = [0xFF; 4];
         let mem2 = [0xDD; 4];
         let mut m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE + 4),
@@ -1468,7 +1478,7 @@ mod test {
         let mut mem1 = [0xff, 0xff];
         let mem2 = [0xff, 0xff];
         let m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw mut mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE + mem1.len() as u64),
@@ -1491,7 +1501,7 @@ mod test {
         let mem2 = [22, 22];
         let mem3 = [33];
         let mut m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![
                     MemoryRegion::new(&raw const mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE + mem1.len() as u64),
@@ -1802,7 +1812,7 @@ mod test {
             let c = Rc::clone(&copied);
             let mut context_object = TestContextObject::new(0);
             context_object.memory_mapping =
-                unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+                unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
             context_object.access_violation_handler =
                 Some(Box::new(move |_, region, _, _, _, _| {
                     let mut vec = c.borrow_mut();
@@ -1854,7 +1864,7 @@ mod test {
             let c = Rc::clone(&copied);
             let mut context_object = TestContextObject::new(0);
             context_object.memory_mapping =
-                unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+                unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
             context_object.access_violation_handler =
                 Some(Box::new(move |_, region, _, _, _, _| {
                     let mut vec = c.borrow_mut();
@@ -1933,7 +1943,7 @@ mod test {
             let c = Rc::clone(&copied);
             let mut context_object = TestContextObject::new(0);
             context_object.memory_mapping =
-                unsafe { MemoryMapping::new(regions, &config, SBPFVersion::V3).unwrap() };
+                unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
             context_object.access_violation_handler =
                 Some(Box::new(move |_, region, _, _, _, _| {
                     // check that the argument passed to MemoryRegion::new is then passed to the
@@ -1973,7 +1983,7 @@ mod test {
         let original = [11, 22];
 
         let m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw const original, ebpf::MM_REGION_SIZE)],
                 &config,
                 SBPFVersion::V4,
@@ -1991,7 +2001,7 @@ mod test {
         let original = [11, 22];
 
         let m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw const original, ebpf::MM_REGION_SIZE)],
                 &config,
                 SBPFVersion::V4,
@@ -2008,7 +2018,7 @@ mod test {
         let original = [11, 22];
         let region = 0x10_0000_0000;
         let m = unsafe {
-            MemoryMapping::new(
+            MemoryMapping::from_regions(
                 vec![MemoryRegion::new(&raw const original, region)],
                 &config,
                 SBPFVersion::V4,
@@ -2070,7 +2080,7 @@ mod test {
             };
             let (a, b, c) = ([0xaau8; 8], [0xbbu8; 8], [0xccu8; 8]);
             let mut mapping = unsafe {
-                MemoryMapping::new(
+                MemoryMapping::from_regions(
                     vec![
                         MemoryRegion::new(&raw const a[..], MM_REGION_SIZE),
                         MemoryRegion::new(&raw const b[..], 2 * MM_REGION_SIZE),
@@ -2086,7 +2096,10 @@ mod test {
             };
 
             assert!(can_read(&mapping, 2 * MM_REGION_SIZE));
-            mapping.get_regions_mut()[0] = MemoryRegion::new(&raw const a[..], 4 * MM_REGION_SIZE);
+            unsafe {
+                mapping.get_regions_mut()[0] =
+                    MemoryRegion::new(&raw const a[..], 4 * MM_REGION_SIZE);
+            }
             mapping.initialize().unwrap();
             assert!(can_read(&mapping, 2 * MM_REGION_SIZE));
         }

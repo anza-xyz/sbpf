@@ -49,10 +49,7 @@ impl Default for TestContextObject {
     fn default() -> Self {
         Self {
             remaining: 0,
-            memory_mapping: unsafe {
-                MemoryMapping::new(vec![], &Config::default(), SBPFVersion::Reserved)
-            }
-            .unwrap(),
+            memory_mapping: MemoryMapping::new(0, &Config::default(), SBPFVersion::Reserved),
             access_violation_handler: None,
         }
     }
@@ -344,7 +341,7 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
         .chain(additional_regions)
         .collect();
 
-    unsafe { MemoryMapping::new(regions, config, sbpf_version) }
+    unsafe { MemoryMapping::from_regions(regions, config, sbpf_version) }
 }
 
 /// Creates a mock-up EbpfVm
