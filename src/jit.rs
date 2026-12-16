@@ -1696,12 +1696,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             };
             // Derive MemoryRegion pointer from upper 32 bit of access vm address
             self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_MAP[0], X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping)))); // R0 = &MemoryMapping
-            let regions_offset = if self.executable.get_sbpf_version() == crate::program::SBPFVersion::V4 {
-                4 * std::mem::size_of::<u64>() // offset_of!(MemoryMappingType::Aligned(AlignedMemoryMapping), regions)
-            } else {
-                2 * std::mem::size_of::<u64>() // offset_of!(MemoryMappingType::Unaligned(UnalignedMemoryMapping), regions)
-            };
-            self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_MAP[0], REGISTER_MAP[0], X86IndirectAccess::Offset(regions_offset as i32))); // R0 = &MemoryMapping.regions[0]
+            self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_MAP[0], REGISTER_MAP[0], X86IndirectAccess::Offset(MemoryMapping::REGIONS_OFFSET as i32))); // R0 = &MemoryMapping.regions[0]
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0x6b, REGISTER_SCRATCH as u8, RSP, std::mem::size_of::<MemoryRegion>() as i64, Some(X86IndirectAccess::OffsetIndexShift(12, RSP, 0)))); // index = *(RSP+4) * std::mem::size_of::<MemoryRegion>() as i64
             self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S64, REGISTER_SCRATCH, 4 * std::mem::size_of::<MemoryRegion>() as i64, None)); // index > MemoryMapping.regions[index].len
             self.emit_ins(X86Instruction::conditional_jump_immediate(0x87, self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 6)));

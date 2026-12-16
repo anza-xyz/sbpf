@@ -639,14 +639,14 @@ impl AlignedMemoryMapping {
     }
 }
 
-/// Common parts of [UnalignedMemoryMapping] and [AlignedMemoryMapping]
+/// Maps virtual memory to host memory.
 pub struct MemoryMapping {
     max_call_depth: i64,
     stack_frame_size: i64,
     /// Executable sbpf_version
     sbpf_version: SBPFVersion,
     initialized: bool,
-    ty: MemoryMappingType,
+    inner: UnalignedMemoryMapping,
 }
 
 impl fmt::Debug for MemoryMapping {
@@ -655,26 +655,21 @@ impl fmt::Debug for MemoryMapping {
             .field("max_call_depth", &self.max_call_depth)
             .field("stack_frame_size", &self.stack_frame_size)
             .field("sbpf_version", &self.sbpf_version)
-            .field("ty", &self.ty)
+            .field("inner", &self.inner)
             .finish()
     }
 }
 
-/// Maps virtual memory to host memory.
-#[derive(Debug)]
-pub enum MemoryMappingType {
-    /// Aligned memory mapping which uses the upper half of an address to
-    /// identify the underlying memory region.
-    Aligned(AlignedMemoryMapping),
-    /// Memory mapping that allows mapping unaligned memory regions.
-    Unaligned(UnalignedMemoryMapping),
-}
-
 impl MemoryMapping {
+    /// Offset to the word containing the pointer to `[MemoryRegions]`.
+    #[cfg_attr(
+        not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")),
+        expect(dead_code)
+    )]
+    pub(crate) const REGIONS_OFFSET: usize =
+        mem::offset_of!(MemoryMapping, inner) + mem::offset_of!(UnalignedMemoryMapping, regions);
+
     /// Creates an unitialized memory mapping
-    ///
-    /// Uses aligned or unaligned memory mapping depending on the value of
-    /// `config.aligned_memory_mapping=true`.
     ///
     /// # Safety
     ///
@@ -694,25 +689,12 @@ impl MemoryMapping {
         config: &Config,
         sbpf_version: SBPFVersion,
     ) -> Self {
-        let ty = if sbpf_version >= SBPFVersion::V4 || config.aligned_memory_mapping {
-            MemoryMappingType::Aligned(AlignedMemoryMapping::new_uninitialized(
-                regions,
-                config.aligned_region_size,
-            ))
-        } else {
-            debug_assert!(
-                sbpf_version <= SBPFVersion::V3,
-                "SBPFv4 and later versions do not support unaligned memory"
-            );
-            MemoryMappingType::Unaligned(UnalignedMemoryMapping::new_uninitialized(regions))
-        };
-
         Self {
             max_call_depth: config.max_call_depth as i64,
             stack_frame_size: config.stack_frame_size as i64,
             sbpf_version,
             initialized: false,
-            ty,
+            inner: UnalignedMemoryMapping::new_uninitialized(regions),
         }
     }
 
@@ -859,19 +841,13 @@ impl MemoryMapping {
     #[inline(always)]
     pub fn find_region(&self, vm_addr: u64) -> Option<(usize, &MemoryRegion)> {
         debug_assert!(self.initialized);
-        match &self.ty {
-            MemoryMappingType::Aligned(inner) => inner.find_region(vm_addr),
-            MemoryMappingType::Unaligned(inner) => inner.find_region(vm_addr),
-        }
+        self.inner.find_region(vm_addr)
     }
 
     /// Returns the `MemoryRegion`s in this mapping.
     #[inline(always)]
     pub fn get_regions(&self) -> &[MemoryRegion] {
-        match &self.ty {
-            MemoryMappingType::Aligned(inner) => &inner.regions,
-            MemoryMappingType::Unaligned(inner) => &inner.regions,
-        }
+        &self.inner.regions
     }
 
     /// Returns the [`MemoryRegion`]s as mutable.
@@ -881,13 +857,7 @@ impl MemoryMapping {
     /// again with [`Self::initialize`] before further use.
     pub fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
         self.initialized = false;
-
-        let regions = match &mut self.ty {
-            MemoryMappingType::Aligned(inner) => inner.regions.as_mut_slice(),
-            MemoryMappingType::Unaligned(inner) => &mut inner.regions,
-        };
-
-        regions
+        &mut self.inner.regions
     }
 
     /// Replaces the `MemoryRegion` at the given index
@@ -912,18 +882,12 @@ impl MemoryMapping {
         {
             return Err(EbpfError::InvalidMemoryRegion(index));
         }
-        match &mut self.ty {
-            MemoryMappingType::Aligned(inner) => inner.replace_region(index, region),
-            MemoryMappingType::Unaligned(inner) => inner.replace_region(index, region),
-        }
+        self.inner.replace_region(index, region)
     }
 
     /// Initialize the MemoryMapping
     pub fn initialize(&mut self) -> Result<(), EbpfError> {
-        let result = match &mut self.ty {
-            MemoryMappingType::Aligned(inner) => inner.initialize(),
-            MemoryMappingType::Unaligned(inner) => inner.initialize(),
-        };
+        let result = self.inner.initialize();
         self.initialized = result.is_ok();
         result
     }
@@ -1387,21 +1351,15 @@ mod test {
 
     #[test]
     fn test_aligned_region() {
-        let config = Config {
-            aligned_memory_mapping: true,
-            ..Config::default()
-        };
-
         let mut mem1 = [0xFF; 4];
         let mem2 = [0xDD; 4];
         let m = unsafe {
-            MemoryMapping::new(
+            AlignedMemoryMapping::new(
                 vec![
                     MemoryRegion::new(&raw mut mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE * 2),
                 ],
-                &config,
-                SBPFVersion::V4,
+                ebpf::MM_REGION_SIZE as usize,
             )
             .unwrap()
         };
@@ -1680,27 +1638,25 @@ mod test {
 
     #[test]
     fn test_aligned_map_replace_region() {
-        let config = Config {
-            aligned_memory_mapping: true,
-            ..Config::default()
-        };
         let mem1 = [11];
         let mem2 = [22, 22];
         let mem3 = [33, 33];
         let mut m = unsafe {
-            MemoryMapping::new(
+            AlignedMemoryMapping::new(
                 vec![
                     MemoryRegion::new(&raw const mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE * 2),
                 ],
-                &config,
-                SBPFVersion::V4,
+                ebpf::MM_REGION_SIZE as usize,
             )
             .unwrap()
         };
 
         assert_eq!(
-            m.map(AccessType::Load, ebpf::MM_REGION_SIZE * 2, 1)
+            m.find_region(ebpf::MM_REGION_SIZE * 2)
+                .unwrap()
+                .1
+                .vm_to_host_buffer(ebpf::MM_REGION_SIZE * 2, 1)
                 .unwrap()
                 .ptr()
                 .addr(),
@@ -1749,7 +1705,10 @@ mod test {
         };
 
         assert_eq!(
-            m.map(AccessType::Load, ebpf::MM_REGION_SIZE * 2, 1)
+            m.find_region(ebpf::MM_REGION_SIZE * 2)
+                .unwrap()
+                .1
+                .vm_to_host_buffer(ebpf::MM_REGION_SIZE * 2, 1)
                 .unwrap()
                 .ptr()
                 .addr(),
@@ -2128,26 +2087,6 @@ mod test {
             store_err_oob.to_string(),
             "Access violation reading 8 bytes at address 0x1000000003 (in unallocated region)"
         );
-    }
-
-    #[test]
-    fn v4_aligned_mapping() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-
-        let mem = [11, 12];
-        let mapping = unsafe {
-            MemoryMapping::new(
-                vec![MemoryRegion::new(&raw const mem, ebpf::MM_REGION_SIZE)],
-                &config,
-                SBPFVersion::V4,
-            )
-            .unwrap()
-        };
-
-        assert!(matches!(mapping.ty, MemoryMappingType::Aligned(_)));
     }
 
     #[test]
