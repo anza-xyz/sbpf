@@ -147,25 +147,14 @@ fn main() {
             .parse::<usize>()
             .unwrap(),
     );
-    let readonly_region = executable.get_ro_region();
-    let regions: Vec<MemoryRegion> =
-        IntoIterator::into_iter(if sbpf_version.enable_lower_rodata_vaddr() {
-            [
-                readonly_region,
-                MemoryRegion::new_empty(ebpf::MM_BYTECODE_START),
-            ]
-        } else {
-            [
-                MemoryRegion::new_empty(ebpf::MM_RODATA_START),
-                readonly_region,
-            ]
-        })
-        .chain([
-            MemoryRegion::new(&raw mut *stack.as_slice_mut(), ebpf::MM_STACK_START),
-            MemoryRegion::new(&raw mut *heap.as_slice_mut(), ebpf::MM_HEAP_START),
-            MemoryRegion::new(&raw mut mem[..], ebpf::MM_INPUT_START),
-        ])
-        .collect();
+    let [rodata_region, bytecode_region] = executable.get_ro_regions();
+    let regions: Vec<MemoryRegion> = vec![
+        rodata_region,
+        bytecode_region,
+        MemoryRegion::new(&raw mut *stack.as_slice_mut(), ebpf::MM_STACK_START),
+        MemoryRegion::new(&raw mut *heap.as_slice_mut(), ebpf::MM_HEAP_START),
+        MemoryRegion::new(&raw mut mem[..], ebpf::MM_INPUT_START),
+    ];
 
     context_object.memory_mapping =
         unsafe { MemoryMapping::new(regions, config, sbpf_version).unwrap() };
