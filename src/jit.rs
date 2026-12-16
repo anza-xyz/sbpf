@@ -1698,8 +1698,8 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_MAP[0], X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping)))); // R0 = &MemoryMapping
             self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_MAP[0], REGISTER_MAP[0], X86IndirectAccess::Offset(MemoryMapping::REGIONS_OFFSET as i32))); // R0 = &MemoryMapping.regions[0]
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0x6b, REGISTER_SCRATCH as u8, RSP, std::mem::size_of::<MemoryRegion>() as i64, Some(X86IndirectAccess::OffsetIndexShift(12, RSP, 0)))); // index = *(RSP+4) * std::mem::size_of::<MemoryRegion>() as i64
-            self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S64, REGISTER_SCRATCH, 4 * std::mem::size_of::<MemoryRegion>() as i64, None)); // index > MemoryMapping.regions[index].len
-            self.emit_ins(X86Instruction::conditional_jump_immediate(0x87, self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 6)));
+            self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S64, REGISTER_SCRATCH, (self.executable.get_sbpf_version().aligned_memory_regions() * std::mem::size_of::<MemoryRegion>()) as i64, None)); // index >= aligned_memory_regions
+            self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 6)));
             self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, REGISTER_SCRATCH, REGISTER_MAP[0], None)); // R0 = &MemoryMapping.regions[index]
             if *anchor_base != 0 { // AccessType::Store
                 self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S8, REGISTER_MAP[0], 0, Some(X86IndirectAccess::Offset(MemoryRegionField::WritableFlag as i32)))); // MemoryMapping.regions[index].writable_flag == 0

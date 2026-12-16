@@ -329,11 +329,11 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
         IntoIterator::into_iter(if sbpf_version.enable_lower_rodata_vaddr() {
             [
                 readonly_region,
-                MemoryRegion::new(&[0u8; 0] as *const [u8], ebpf::MM_BYTECODE_START),
+                MemoryRegion::new_empty(ebpf::MM_BYTECODE_START),
             ]
         } else {
             [
-                MemoryRegion::new(&[0u8; 0] as *const [u8], ebpf::MM_RODATA_START),
+                MemoryRegion::new_empty(ebpf::MM_RODATA_START),
                 readonly_region,
             ]
         })

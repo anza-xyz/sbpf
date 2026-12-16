@@ -109,6 +109,14 @@ impl SBPFVersion {
         matches!(self, SBPFVersion::V3 | SBPFVersion::V4)
     }
 
+    /// The number of memory regions at the start of a memory mapping that must be aligned.
+    ///
+    /// These are the rodata, bytecode, stack, heap and the first input region. Region `i` of these
+    /// must start at `i * MM_REGION_SIZE` and be at most `MM_REGION_SIZE` bytes long.
+    pub const fn aligned_memory_regions(self) -> usize {
+        5
+    }
+
     /// Calculate the target program counter for a CALL_IMM instruction depending on
     /// the SBPF version.
     pub const fn calculate_call_imm_target_pc(self, pc: usize, imm: i64) -> u32 {
