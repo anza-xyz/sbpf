@@ -4799,7 +4799,14 @@ fn test_max_call_depth_zero() {
             _ => unreachable!(),
         }
         let mut context_object = TestContextObject::new(10);
-        create_vm!(vm, &executable, &mut context_object, stack, heap, vec![]);
+        create_vm!(
+            vm,
+            &executable,
+            &mut context_object,
+            stack,
+            heap,
+            vec![MemoryRegion::new_empty(ebpf::MM_INPUT_START)]
+        );
         let mut mode = mode;
         let mut call_frames = vec![CallFrame::default(); 1];
         let (_, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);

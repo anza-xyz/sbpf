@@ -493,6 +493,23 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                     }
                     cfg_select! {
                         all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64") => {
+                            // JIT implements a fast path for memory accesses and it currently
+                            // requires the first regions to be aligned.
+                            let aligned_len = executable.get_sbpf_version().aligned_memory_regions();
+                            let regions = self.context().active_mapping().get_regions();
+                            let Some(aligned_regions) = regions.get(..aligned_len) else {
+                                let error = EbpfError::InvalidMemoryRegion(regions.len());
+                                return (0, ProgramResult::Err(error));
+                            };
+                            for (index, region) in aligned_regions.iter().enumerate() {
+                                let expected_start = (index as u64) * ebpf::MM_REGION_SIZE;
+                                if region.vm_addr_range().start != expected_start
+                                    || region.len() as u64 > ebpf::MM_REGION_SIZE
+                                {
+                                    let error = EbpfError::InvalidMemoryRegion(index);
+                                    return (0, ProgramResult::Err(error));
+                                }
+                            }
                             self.memory_mapping = self.context().active_mapping();
                             let registers = self.registers;
                             compiled_program.invoke(executable.get_config(), self, registers);
