@@ -17,12 +17,13 @@ use solana_sbpf::{
 use std::hint;
 
 fn generate_memory_regions(
+    start: u64,
     entries: usize,
     writable: bool,
     mut prng: Option<&mut SmallRng>,
 ) -> (Vec<MemoryRegion>, u64) {
     let mut memory_regions = Vec::with_capacity(entries);
-    let mut offset = 0x100000000;
+    let mut offset = start;
     for _ in 0..entries {
         let length = match &mut prng {
             Some(prng) => (*prng).gen::<u8>() as u64 + 4,
@@ -39,6 +40,21 @@ fn generate_memory_regions(
     (memory_regions, offset)
 }
 
+fn region_prefix(aligned: bool) -> (Vec<MemoryRegion>, u64) {
+    let aligned_regions = if aligned {
+        1
+    } else {
+        SBPFVersion::V3.aligned_memory_regions()
+    };
+    let prefix = (0..aligned_regions)
+        .map(|slot| MemoryRegion::new_empty(slot as u64 * 0x100000000))
+        .collect();
+    (
+        prefix,
+        (aligned_regions as u64 + !aligned as u64) * 0x100000000,
+    )
+}
+
 macro_rules! new_prng {
     ( ) => {
         SmallRng::from_seed([0; 32])
@@ -51,10 +67,11 @@ fn bench_prng(c: &mut Criterion) {
 }
 
 macro_rules! bench_randomized_access_with_0001_entry {
-    (do_bench, $name:ident, $aligned_memory_mapping:expr) => {
+    (do_bench, $name:ident, $aligned:expr) => {
         fn $name(c: &mut Criterion) {
             let content = vec![0; 1024 * 2];
-            let memory_regions = vec![MemoryRegion::new(&raw const content[..], 0x100000000)];
+            let (mut memory_regions, start) = region_prefix($aligned);
+            memory_regions.push(MemoryRegion::new(&raw const content[..], start));
             let config = Config::default();
             let memory_mapping =
                 unsafe { MemoryMapping::from_regions(memory_regions, &config, SBPFVersion::V3) }
@@ -64,7 +81,7 @@ macro_rules! bench_randomized_access_with_0001_entry {
                 b.iter(|| {
                     let _ = memory_mapping.map(
                         AccessType::Load,
-                        0x100000000 + (prng.gen::<u64>() % content.len() as u64),
+                        start + (prng.gen::<u64>() % content.len() as u64),
                         1,
                     );
                 })
@@ -87,10 +104,12 @@ macro_rules! bench_randomized_access_with_0001_entry {
 bench_randomized_access_with_0001_entry!();
 
 macro_rules! bench_randomized_access_with_n_entries {
-    (do_bench, $name:ident, $aligned_memory_mapping:expr, $n:expr) => {
+    (do_bench, $name:ident, $aligned:expr, $n:expr) => {
         fn $name(c: &mut Criterion) {
             let mut prng = new_prng!();
-            let (memory_regions, end_address) = generate_memory_regions($n, false, Some(&mut prng));
+            let (mut memory_regions, start) = region_prefix($aligned);
+            let (regions, end_address) = generate_memory_regions(start, $n, false, Some(&mut prng));
+            memory_regions.extend(regions);
             let config = Config::default();
             let memory_mapping =
                 unsafe { MemoryMapping::from_regions(memory_regions, &config, SBPFVersion::V3) }
@@ -99,7 +118,7 @@ macro_rules! bench_randomized_access_with_n_entries {
                 b.iter(|| {
                     let _ = memory_mapping.map(
                         AccessType::Load,
-                        0x100000000 + (prng.gen::<u64>() % end_address),
+                        start + (prng.gen::<u64>() % end_address),
                         1,
                     );
                 })
@@ -138,18 +157,20 @@ bench_randomized_access_with_n_entries!(
 );
 
 macro_rules! bench_randomized_mapping_with_n_entries {
-    (do_bench, $name:ident, $aligned_memory_mapping:expr, $n:expr) => {
+    (do_bench, $name:ident, $aligned:expr, $n:expr) => {
         fn $name(c: &mut Criterion) {
             let mut prng = new_prng!();
-            let (memory_regions, _end_address) =
-                generate_memory_regions($n, false, Some(&mut prng));
+            let (mut memory_regions, start) = region_prefix($aligned);
+            let (regions, _end_address) =
+                generate_memory_regions(start, $n, false, Some(&mut prng));
+            memory_regions.extend(regions);
             let config = Config::default();
             let memory_mapping =
                 unsafe { MemoryMapping::from_regions(memory_regions, &config, SBPFVersion::V3) }
                     .unwrap();
             c.bench_function(stringify!($name), |b| {
                 b.iter(|| {
-                    let _ = memory_mapping.map(AccessType::Load, 0x100000000, 1);
+                    let _ = memory_mapping.map(AccessType::Load, start, 1);
                 })
             });
         }
@@ -191,16 +212,18 @@ bench_randomized_mapping_with_n_entries!(
 );
 
 macro_rules! bench_mapping_with_n_entries {
-    (do_bench, $name:ident, $aligned_memory_mapping:expr, $n:expr) => {
+    (do_bench, $name:ident, $aligned:expr, $n:expr) => {
         fn $name(c: &mut Criterion) {
-            let (memory_regions, _end_address) = generate_memory_regions($n, false, None);
+            let (mut memory_regions, start) = region_prefix($aligned);
+            let (regions, _end_address) = generate_memory_regions(start, $n, false, None);
+            memory_regions.extend(regions);
             let config = Config::default();
             let memory_mapping =
                 unsafe { MemoryMapping::from_regions(memory_regions, &config, SBPFVersion::V3) }
                     .unwrap();
             c.bench_function(stringify!($name), |b| {
                 b.iter(|| {
-                    let _ = memory_mapping.map(AccessType::Load, 0x100000000, 1);
+                    let _ = memory_mapping.map(AccessType::Load, start, 1);
                 })
             });
         }
@@ -248,21 +271,14 @@ enum MemoryOperation {
 }
 
 fn do_bench_mapping_operation(c: &mut Criterion, name: &str, op: MemoryOperation) {
-    let vm_addr = 0x100000000;
+    let (mut memory_regions, vm_addr) = region_prefix(false);
     let mut mem1 = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
     let mut mem2 = [0x22; 1];
+    memory_regions.push(MemoryRegion::new(&raw mut mem1[..], vm_addr));
+    memory_regions.push(MemoryRegion::new(&raw mut mem2[..], vm_addr + 8));
     let config = Config::default();
-    let mut memory_mapping = unsafe {
-        MemoryMapping::from_regions(
-            vec![
-                MemoryRegion::new(&raw mut mem1[..], vm_addr),
-                MemoryRegion::new(&raw mut mem2[..], vm_addr + 8),
-            ],
-            &config,
-            SBPFVersion::V3,
-        )
-    }
-    .unwrap();
+    let mut memory_mapping =
+        unsafe { MemoryMapping::from_regions(memory_regions, &config, SBPFVersion::V3) }.unwrap();
 
     match op {
         MemoryOperation::Map => {
