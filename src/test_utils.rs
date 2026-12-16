@@ -495,17 +495,12 @@ macro_rules! test_interpreter_and_jit {
                     if !compare_register_trace(&_trace_interpreter, trace_jit) {
                         println!("[{mode_name}] register trace diverged");
                         let analysis = Analysis::from_executable(&$executable).unwrap();
-                        let mut output = String::new();
-                        analysis
-                            .disassemble_register_trace(
-                                &mut output,
-                                &_trace_interpreter,
-                            )
-                            .unwrap();
-                        analysis
-                            .disassemble_register_trace(&mut output, trace_jit)
-                            .unwrap();
-                        print!("{output}");
+                        for trace in [&_trace_interpreter, trace_jit] {
+                            print!(
+                                "{}",
+                                std::fmt::from_fn(|f| analysis.disassemble_register_trace(f, trace)),
+                            );
+                        }
                         diverged = true;
                     }
                     assert!(!diverged, "[{}] diverged from the interpreter", mode_name);
@@ -564,14 +559,12 @@ macro_rules! test_interpreter_and_jit {
             if !compare_register_trace(&_trace_interpreter, &parrot.register_trace) {
                 println!("[{mode_name}] register trace diverged");
                 let analysis = Analysis::from_executable(&$executable).unwrap();
-                let mut output = String::new();
-                analysis
-                    .disassemble_register_trace(&mut output, &_trace_interpreter)
-                    .unwrap();
-                analysis
-                    .disassemble_register_trace(&mut output, &parrot.register_trace)
-                    .unwrap();
-                print!("{output}");
+                for trace in [&_trace_interpreter, &parrot.register_trace] {
+                    print!(
+                        "{}",
+                        std::fmt::from_fn(|f| analysis.disassemble_register_trace(f, trace)),
+                    );
+                }
                 diverged = true;
             }
             assert!(!diverged, "[{}] diverged from the interpreter", mode_name);

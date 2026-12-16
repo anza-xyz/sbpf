@@ -11,7 +11,13 @@ use solana_sbpf::{
     verifier::RequisiteVerifier,
     vm::{CallFrame, Config, DynamicAnalysis, EbpfVm, ExecutionMode, MAX_INSTRUCTION_METER},
 };
-use std::{fs::File, io::Read, path::Path, sync::Arc};
+use std::{
+    fmt::from_fn,
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    sync::Arc,
+};
 
 fn main() {
     let matches = App::new("Solana BPF CLI")
@@ -177,19 +183,15 @@ fn main() {
     };
     match matches.value_of("use") {
         Some("cfg") => {
-            let mut output = String::new();
-            analysis
-                .as_ref()
-                .unwrap()
-                .visualize_graphically(&mut output, None)
-                .unwrap();
-            std::fs::write("cfg.dot", output).unwrap();
+            let mut file = File::create("cfg.dot").unwrap();
+            let analysis = analysis.as_ref().unwrap();
+            let graph = from_fn(|f| analysis.visualize_graphically(f, None));
+            write!(file, "{graph}").unwrap();
             return;
         }
         Some("disassembler") => {
-            let mut output = String::new();
-            analysis.as_ref().unwrap().disassemble(&mut output).unwrap();
-            print!("{output}");
+            let analysis = analysis.as_ref().unwrap();
+            print!("{}", from_fn(|f| analysis.disassemble(f)));
             return;
         }
         _ => {}
@@ -201,22 +203,15 @@ fn main() {
     println!("Instruction Count: {instruction_count}");
     if matches.is_present("trace") {
         println!("Trace:\n");
-        let mut output = String::new();
-        analysis
-            .as_ref()
-            .unwrap()
-            .disassemble_register_trace(&mut output, &vm.register_trace)
-            .unwrap();
-        print!("{output}");
+        let analysis = analysis.as_ref().unwrap();
+        let trace = from_fn(|f| analysis.disassemble_register_trace(f, &vm.register_trace));
+        print!("{trace}");
     }
     if matches.is_present("profile") {
-        let dynamic_analysis = DynamicAnalysis::new(&vm.register_trace, analysis.as_ref().unwrap());
-        let mut output = String::new();
-        analysis
-            .as_ref()
-            .unwrap()
-            .visualize_graphically(&mut output, Some(&dynamic_analysis))
-            .unwrap();
-        std::fs::write("profile.dot", output).unwrap();
+        let analysis = analysis.as_ref().unwrap();
+        let dynamic_analysis = DynamicAnalysis::new(&vm.register_trace, analysis);
+        let mut file = File::create("profile.dot").unwrap();
+        let graph = from_fn(|f| analysis.visualize_graphically(f, Some(&dynamic_analysis)));
+        write!(file, "{graph}").unwrap();
     }
 }
