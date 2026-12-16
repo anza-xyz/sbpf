@@ -507,12 +507,10 @@ fn call_target_is_resolved_from_the_instruction_pointer() {
         // The call ends its basic block
         assert!(analysis.cfg_nodes.contains_key(&4), "SBPF: {:?}", version);
 
-        let mut dot = Vec::new();
+        let mut dot = String::new();
         analysis.visualize_graphically(&mut dot, None).unwrap();
         assert!(
-            String::from_utf8(dot)
-                .unwrap()
-                .contains("<td align=\"left\">call</td><td align=\"left\">function_5</td>"),
+            dot.contains("<td align=\"left\">call</td><td align=\"left\">function_5</td>"),
             "SBPF: {:?}",
             version
         );
@@ -542,9 +540,8 @@ fn internal_calls_are_resolved_without_labels() {
             "SBPF: {version:?}"
         );
 
-        let mut asm = Vec::new();
+        let mut asm = String::new();
         analysis.disassemble(&mut asm).unwrap();
-        let asm = String::from_utf8(asm).unwrap();
         assert!(asm.contains("call function_2"), "SBPF: {:?}", version);
     }
 }

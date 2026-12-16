@@ -177,21 +177,19 @@ fn main() {
     };
     match matches.value_of("use") {
         Some("cfg") => {
-            let mut file = File::create("cfg.dot").unwrap();
+            let mut output = String::new();
             analysis
                 .as_ref()
                 .unwrap()
-                .visualize_graphically(&mut file, None)
+                .visualize_graphically(&mut output, None)
                 .unwrap();
+            std::fs::write("cfg.dot", output).unwrap();
             return;
         }
         Some("disassembler") => {
-            let stdout = std::io::stdout();
-            analysis
-                .as_ref()
-                .unwrap()
-                .disassemble(&mut stdout.lock())
-                .unwrap();
+            let mut output = String::new();
+            analysis.as_ref().unwrap().disassemble(&mut output).unwrap();
+            print!("{output}");
             return;
         }
         _ => {}
@@ -203,20 +201,22 @@ fn main() {
     println!("Instruction Count: {instruction_count}");
     if matches.is_present("trace") {
         println!("Trace:\n");
-        let stdout = std::io::stdout();
+        let mut output = String::new();
         analysis
             .as_ref()
             .unwrap()
-            .disassemble_register_trace(&mut stdout.lock(), &vm.register_trace)
+            .disassemble_register_trace(&mut output, &vm.register_trace)
             .unwrap();
+        print!("{output}");
     }
     if matches.is_present("profile") {
         let dynamic_analysis = DynamicAnalysis::new(&vm.register_trace, analysis.as_ref().unwrap());
-        let mut file = File::create("profile.dot").unwrap();
+        let mut output = String::new();
         analysis
             .as_ref()
             .unwrap()
-            .visualize_graphically(&mut file, Some(&dynamic_analysis))
+            .visualize_graphically(&mut output, Some(&dynamic_analysis))
             .unwrap();
+        std::fs::write("profile.dot", output).unwrap();
     }
 }

@@ -464,13 +464,13 @@ impl<'a> Analysis<'a> {
     }
 
     /// Generates labels for assembler code
-    pub fn disassemble_label<W: std::io::Write>(
+    pub fn disassemble_label<W: core::fmt::Write>(
         &self,
         output: &mut W,
         suppress_extra_newlines: bool,
         pc: usize,
         last_basic_block: &mut usize,
-    ) -> std::io::Result<()> {
+    ) -> core::fmt::Result {
         if let Some(cfg_node) = self.cfg_nodes.get(&pc) {
             let is_function = self.functions.contains_key(&pc);
             if is_function || cfg_node.sources != vec![*last_basic_block] {
@@ -502,7 +502,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Generates assembler code for the analyzed executable
-    pub fn disassemble<W: std::io::Write>(&self, output: &mut W) -> std::io::Result<()> {
+    pub fn disassemble<W: core::fmt::Write>(&self, output: &mut W) -> core::fmt::Result {
         let mut last_basic_block = usize::MAX;
         for insn in self.instructions.iter() {
             self.disassemble_label(
@@ -521,11 +521,11 @@ impl<'a> Analysis<'a> {
     }
 
     /// Use this method to print the trace log
-    pub fn disassemble_register_trace<W: std::io::Write>(
+    pub fn disassemble_register_trace<W: core::fmt::Write>(
         &self,
         output: &mut W,
         register_trace: &[RegisterTraceEntry],
-    ) -> Result<(), std::io::Error> {
+    ) -> core::fmt::Result {
         let mut pc_to_insn_index = vec![
             0usize;
             self.instructions
@@ -574,11 +574,11 @@ impl<'a> Analysis<'a> {
     }
 
     /// Generates a graphviz DOT of the analyzed executable
-    pub fn visualize_graphically<W: std::io::Write>(
+    pub fn visualize_graphically<W: core::fmt::Write>(
         &self,
         output: &mut W,
         dynamic_analysis: Option<&DynamicAnalysis>,
-    ) -> std::io::Result<()> {
+    ) -> core::fmt::Result {
         fn html_escape(string: &str) -> String {
             string
                 .replace('&', "&amp;")
@@ -586,14 +586,14 @@ impl<'a> Analysis<'a> {
                 .replace('>', "&gt;")
                 .replace('\"', "&quot;")
         }
-        fn emit_cfg_node<W: std::io::Write>(
+        fn emit_cfg_node<W: core::fmt::Write>(
             output: &mut W,
             dynamic_analysis: Option<&DynamicAnalysis>,
             analysis: &Analysis,
             function_range: core::ops::Range<usize>,
             alias_nodes: &mut BTreeSet<usize>,
             cfg_node_start: usize,
-        ) -> std::io::Result<()> {
+        ) -> core::fmt::Result {
             let cfg_node = &analysis.cfg_nodes[&cfg_node_start];
             writeln!(output, "    lbb_{} [label=<<table border=\"0\" cellborder=\"0\" cellpadding=\"3\">{}</table>>];",
                 cfg_node_start,

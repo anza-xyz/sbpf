@@ -495,16 +495,17 @@ macro_rules! test_interpreter_and_jit {
                     if !compare_register_trace(&_trace_interpreter, trace_jit) {
                         println!("[{mode_name}] register trace diverged");
                         let analysis = Analysis::from_executable(&$executable).unwrap();
-                        let stdout = std::io::stdout();
+                        let mut output = String::new();
                         analysis
                             .disassemble_register_trace(
-                                &mut stdout.lock(),
+                                &mut output,
                                 &_trace_interpreter,
                             )
                             .unwrap();
                         analysis
-                            .disassemble_register_trace(&mut stdout.lock(), trace_jit)
+                            .disassemble_register_trace(&mut output, trace_jit)
                             .unwrap();
+                        print!("{output}");
                         diverged = true;
                     }
                     assert!(!diverged, "[{}] diverged from the interpreter", mode_name);
@@ -563,13 +564,14 @@ macro_rules! test_interpreter_and_jit {
             if !compare_register_trace(&_trace_interpreter, &parrot.register_trace) {
                 println!("[{mode_name}] register trace diverged");
                 let analysis = Analysis::from_executable(&$executable).unwrap();
-                let stdout = std::io::stdout();
+                let mut output = String::new();
                 analysis
-                    .disassemble_register_trace(&mut stdout.lock(), &_trace_interpreter)
+                    .disassemble_register_trace(&mut output, &_trace_interpreter)
                     .unwrap();
                 analysis
-                    .disassemble_register_trace(&mut stdout.lock(), &parrot.register_trace)
+                    .disassemble_register_trace(&mut output, &parrot.register_trace)
                     .unwrap();
+                print!("{output}");
                 diverged = true;
             }
             assert!(!diverged, "[{}] diverged from the interpreter", mode_name);
