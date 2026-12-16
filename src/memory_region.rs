@@ -399,140 +399,6 @@ impl std::fmt::Display for AccessType {
     }
 }
 
-/// Memory mapping based on eytzinger search.
-pub struct UnalignedMemoryMapping {
-    /// Common parts
-    regions: Box<[MemoryRegion]>,
-    /// Regions vm_addr fields in Eytzinger order
-    region_addresses: Box<[u64]>,
-    /// Converts the Eytzinger order back to the original order
-    region_index_lookup: Box<[usize]>,
-    /// Cache of the last `MappingCache::SIZE` vm_addr => region_index lookups
-    cache: UnsafeCell<MappingCache>,
-}
-
-impl fmt::Debug for UnalignedMemoryMapping {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnalignedMemoryMapping")
-            .field("regions", &self.regions)
-            .field("cache", &self.cache)
-            .finish()
-    }
-}
-
-impl UnalignedMemoryMapping {
-    fn construct_eytzinger_order(&mut self, mut in_index: usize, out_index: usize) -> usize {
-        if out_index >= self.regions.len() {
-            return in_index;
-        }
-        in_index =
-            self.construct_eytzinger_order(in_index, out_index.saturating_mul(2).saturating_add(1));
-        self.region_addresses[out_index] = self.regions[in_index].vm_addr;
-        self.region_index_lookup[out_index] = in_index;
-        self.construct_eytzinger_order(
-            in_index.saturating_add(1),
-            out_index.saturating_mul(2).saturating_add(2),
-        )
-    }
-
-    /// Create an uninitialized UnalignedMapping
-    ///
-    /// # Safety
-    ///
-    /// Refer to [`MemoryMapping::new_uninitialized`].
-    pub unsafe fn new_uninitialized(regions: Vec<MemoryRegion>) -> Self {
-        let number_of_regions = regions.len();
-        Self {
-            regions: regions.into_boxed_slice(),
-            region_addresses: vec![0; number_of_regions].into_boxed_slice(),
-            region_index_lookup: vec![0; number_of_regions].into_boxed_slice(),
-            cache: UnsafeCell::new(MappingCache::new()),
-        }
-    }
-
-    /// Creates a new MemoryMapping structure from the given regions
-    ///
-    /// # Safety
-    ///
-    /// Refer to [`MemoryMapping::new_uninitialized`].
-    pub unsafe fn new(regions: Vec<MemoryRegion>) -> Result<Self, EbpfError> {
-        let mut mapping = Self::new_uninitialized(regions);
-        mapping.initialize()?;
-        Ok(mapping)
-    }
-
-    /// Initialize the memory mapping
-    pub fn initialize(&mut self) -> Result<(), EbpfError> {
-        self.cache.get_mut().flush();
-        self.regions.sort();
-        let number_of_regions = self.regions.len();
-        for index in 1..number_of_regions {
-            let first = &self.regions[index.saturating_sub(1)];
-            let second = &self.regions[index];
-            if first.vm_addr_range().end > second.vm_addr {
-                return Err(EbpfError::InvalidMemoryRegion(index));
-            }
-        }
-
-        self.construct_eytzinger_order(0, 0);
-        Ok(())
-    }
-
-    /// Returns the `MemoryRegion` which may contain the given address.
-    #[allow(clippy::arithmetic_side_effects)]
-    #[inline(always)]
-    pub fn find_region(&self, vm_addr: u64) -> Option<(usize, &MemoryRegion)> {
-        // Safety:
-        // &mut references to the mapping cache are only created internally from methods that do not
-        // invoke each other. UnalignedMemoryMapping is !Sync, so the cache reference below is
-        // guaranteed to be unique.
-        let cache = unsafe { &mut *self.cache.get() };
-        if let Some(index) = cache.find(vm_addr) {
-            // Safety:
-            // Cached index, we validated it before caching it. See the corresponding safety section
-            // in the miss branch.
-            Some((index, unsafe { self.regions.get_unchecked(index) }))
-        } else {
-            let mut index = 1;
-            while index <= self.region_addresses.len() {
-                // Safety:
-                // we start the search at index=1 and in the loop condition check
-                // for index <= len, so bound checks can be avoided
-                index = (index << 1)
-                    + unsafe { *self.region_addresses.get_unchecked(index - 1) <= vm_addr }
-                        as usize;
-            }
-            index >>= index.trailing_zeros() + 1;
-            if index == 0 {
-                return None;
-            }
-            // Safety:
-            // we check for index==0 above, and by construction if we get here index
-            // must be contained in region
-            index = unsafe { *self.region_index_lookup.get_unchecked(index - 1) };
-            let region = unsafe { self.regions.get_unchecked(index) };
-            cache.insert(region.vm_addr_range(), index);
-            Some((index, region))
-        }
-    }
-
-    /// Replaces the `MemoryRegion` at the given index
-    ///
-    /// # Safety
-    ///
-    /// Refer to [`MemoryMapping::new_uninitialized`].
-    #[inline(always)]
-    pub unsafe fn replace_region(
-        &mut self,
-        index: usize,
-        region: MemoryRegion,
-    ) -> Result<(), EbpfError> {
-        self.regions[index] = region;
-        self.cache.get_mut().flush();
-        Ok(())
-    }
-}
-
 /// Memory mapping that uses the upper half of an address to identify the
 /// underlying memory region.
 #[derive(Debug)]
@@ -639,14 +505,22 @@ impl AlignedMemoryMapping {
     }
 }
 
-/// Common parts of [UnalignedMemoryMapping] and [AlignedMemoryMapping]
+/// Maps virtual memory to host memory, finding regions with an eytzinger search.
 pub struct MemoryMapping {
-    max_call_depth: i64,
-    stack_frame_size: i64,
+    initialized: bool,
     /// Executable sbpf_version
     sbpf_version: SBPFVersion,
-    initialized: bool,
-    ty: MemoryMappingType,
+    max_call_depth: i64,
+    stack_frame_size: i64,
+
+    /// Cache of the recent lookups.
+    cache: UnsafeCell<MappingCache>,
+    /// Converts the Eytzinger order back to `regions` indices.
+    region_index_lookup: Box<[usize]>,
+    /// The regions' `vm_addr` fields in Eytzinger order.
+    region_addresses: Box<[u64]>,
+
+    regions: Box<[MemoryRegion]>,
 }
 
 impl fmt::Debug for MemoryMapping {
@@ -655,26 +529,21 @@ impl fmt::Debug for MemoryMapping {
             .field("max_call_depth", &self.max_call_depth)
             .field("stack_frame_size", &self.stack_frame_size)
             .field("sbpf_version", &self.sbpf_version)
-            .field("ty", &self.ty)
+            .field("regions", &self.regions)
+            .field("cache", &self.cache)
             .finish()
     }
 }
 
-/// Maps virtual memory to host memory.
-#[derive(Debug)]
-pub enum MemoryMappingType {
-    /// Aligned memory mapping which uses the upper half of an address to
-    /// identify the underlying memory region.
-    Aligned(AlignedMemoryMapping),
-    /// Memory mapping that allows mapping unaligned memory regions.
-    Unaligned(UnalignedMemoryMapping),
-}
-
 impl MemoryMapping {
+    /// Offset to the word containing the pointer to `[MemoryRegions]`.
+    #[cfg_attr(
+        not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")),
+        expect(dead_code)
+    )]
+    pub(crate) const REGIONS_OFFSET: usize = mem::offset_of!(MemoryMapping, regions);
+
     /// Creates an unitialized memory mapping
-    ///
-    /// Uses aligned or unaligned memory mapping depending on the value of
-    /// `config.aligned_memory_mapping=true`.
     ///
     /// # Safety
     ///
@@ -694,25 +563,16 @@ impl MemoryMapping {
         config: &Config,
         sbpf_version: SBPFVersion,
     ) -> Self {
-        let ty = if sbpf_version >= SBPFVersion::V4 || config.aligned_memory_mapping {
-            MemoryMappingType::Aligned(AlignedMemoryMapping::new_uninitialized(
-                regions,
-                config.aligned_region_size,
-            ))
-        } else {
-            debug_assert!(
-                sbpf_version <= SBPFVersion::V3,
-                "SBPFv4 and later versions do not support unaligned memory"
-            );
-            MemoryMappingType::Unaligned(UnalignedMemoryMapping::new_uninitialized(regions))
-        };
-
+        let number_of_regions = regions.len();
         Self {
             max_call_depth: config.max_call_depth as i64,
             stack_frame_size: config.stack_frame_size as i64,
             sbpf_version,
             initialized: false,
-            ty,
+            cache: UnsafeCell::new(MappingCache::new()),
+            region_index_lookup: vec![0; number_of_regions].into_boxed_slice(),
+            region_addresses: vec![0; number_of_regions].into_boxed_slice(),
+            regions: regions.into_boxed_slice(),
         }
     }
 
@@ -856,22 +716,48 @@ impl MemoryMapping {
     }
 
     /// Returns the `MemoryRegion` which may contain the given address.
+    #[allow(clippy::arithmetic_side_effects)]
     #[inline(always)]
     pub fn find_region(&self, vm_addr: u64) -> Option<(usize, &MemoryRegion)> {
         debug_assert!(self.initialized);
-        match &self.ty {
-            MemoryMappingType::Aligned(inner) => inner.find_region(vm_addr),
-            MemoryMappingType::Unaligned(inner) => inner.find_region(vm_addr),
+        // SAFETY:
+        // &mut references to the mapping cache are only created internally from methods that do not
+        // invoke each other. MemoryMapping is !Sync, so the cache reference below is guaranteed to
+        // be unique.
+        let cache = unsafe { &mut *self.cache.get() };
+        if let Some(index) = cache.find(vm_addr) {
+            // SAFETY:
+            // Cached index, we validated it before caching it. See the corresponding safety section
+            // in the miss branch.
+            Some((index, unsafe { self.regions.get_unchecked(index) }))
+        } else {
+            let mut index = 1;
+            while index <= self.region_addresses.len() {
+                // SAFETY:
+                // we start the search at index=1 and in the loop condition check
+                // for index <= len, so bound checks can be avoided
+                index = (index << 1)
+                    + unsafe { *self.region_addresses.get_unchecked(index - 1) <= vm_addr }
+                        as usize;
+            }
+            index >>= index.trailing_zeros() + 1;
+            if index == 0 {
+                return None;
+            }
+            // SAFETY:
+            // we check for index==0 above, and by construction if we get here index
+            // must be contained in region
+            index = unsafe { *self.region_index_lookup.get_unchecked(index - 1) };
+            let region = unsafe { self.regions.get_unchecked(index) };
+            cache.insert(region.vm_addr_range(), index);
+            Some((index, region))
         }
     }
 
     /// Returns the `MemoryRegion`s in this mapping.
     #[inline(always)]
     pub fn get_regions(&self) -> &[MemoryRegion] {
-        match &self.ty {
-            MemoryMappingType::Aligned(inner) => &inner.regions,
-            MemoryMappingType::Unaligned(inner) => &inner.regions,
-        }
+        &self.regions
     }
 
     /// Returns the [`MemoryRegion`]s as mutable.
@@ -881,13 +767,7 @@ impl MemoryMapping {
     /// again with [`Self::initialize`] before further use.
     pub fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
         self.initialized = false;
-
-        let regions = match &mut self.ty {
-            MemoryMappingType::Aligned(inner) => inner.regions.as_mut_slice(),
-            MemoryMappingType::Unaligned(inner) => &mut inner.regions,
-        };
-
-        regions
+        &mut self.regions
     }
 
     /// Replaces the `MemoryRegion` at the given index
@@ -912,20 +792,42 @@ impl MemoryMapping {
         {
             return Err(EbpfError::InvalidMemoryRegion(index));
         }
-        match &mut self.ty {
-            MemoryMappingType::Aligned(inner) => inner.replace_region(index, region),
-            MemoryMappingType::Unaligned(inner) => inner.replace_region(index, region),
-        }
+        self.regions[index] = region;
+        self.cache.get_mut().flush();
+        Ok(())
     }
 
-    /// Initialize the MemoryMapping
+    /// Initializes the `MemoryMapping` data structures for translation.
+    ///
+    /// The regions must not overlap.
     pub fn initialize(&mut self) -> Result<(), EbpfError> {
-        let result = match &mut self.ty {
-            MemoryMappingType::Aligned(inner) => inner.initialize(),
-            MemoryMappingType::Unaligned(inner) => inner.initialize(),
-        };
-        self.initialized = result.is_ok();
-        result
+        self.initialized = false;
+        self.cache.get_mut().flush();
+        let regions = &mut self.regions;
+        regions.sort();
+        for index in 1..regions.len() {
+            if regions[index.saturating_sub(1)].vm_addr_range().end > regions[index].vm_addr {
+                return Err(EbpfError::InvalidMemoryRegion(index));
+            }
+        }
+        self.construct_eytzinger_order(0, 0);
+        self.initialized = true;
+        Ok(())
+    }
+
+    /// Fills `region_addresses` and `region_index_lookup`.
+    fn construct_eytzinger_order(&mut self, mut in_index: usize, out_index: usize) -> usize {
+        if out_index >= self.region_addresses.len() {
+            return in_index;
+        }
+        in_index =
+            self.construct_eytzinger_order(in_index, out_index.saturating_mul(2).saturating_add(1));
+        self.region_addresses[out_index] = self.regions[in_index].vm_addr;
+        self.region_index_lookup[out_index] = in_index;
+        self.construct_eytzinger_order(
+            in_index.saturating_add(1),
+            out_index.saturating_mul(2).saturating_add(2),
+        )
     }
 
     #[cold]
@@ -1387,21 +1289,15 @@ mod test {
 
     #[test]
     fn test_aligned_region() {
-        let config = Config {
-            aligned_memory_mapping: true,
-            ..Config::default()
-        };
-
         let mut mem1 = [0xFF; 4];
         let mem2 = [0xDD; 4];
         let m = unsafe {
-            MemoryMapping::new(
+            AlignedMemoryMapping::new(
                 vec![
                     MemoryRegion::new(&raw mut mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE * 2),
                 ],
-                &config,
-                SBPFVersion::V4,
+                ebpf::MM_REGION_SIZE as usize,
             )
             .unwrap()
         };
@@ -1680,27 +1576,25 @@ mod test {
 
     #[test]
     fn test_aligned_map_replace_region() {
-        let config = Config {
-            aligned_memory_mapping: true,
-            ..Config::default()
-        };
         let mem1 = [11];
         let mem2 = [22, 22];
         let mem3 = [33, 33];
         let mut m = unsafe {
-            MemoryMapping::new(
+            AlignedMemoryMapping::new(
                 vec![
                     MemoryRegion::new(&raw const mem1, ebpf::MM_REGION_SIZE),
                     MemoryRegion::new(&raw const mem2, ebpf::MM_REGION_SIZE * 2),
                 ],
-                &config,
-                SBPFVersion::V4,
+                ebpf::MM_REGION_SIZE as usize,
             )
             .unwrap()
         };
 
         assert_eq!(
-            m.map(AccessType::Load, ebpf::MM_REGION_SIZE * 2, 1)
+            m.find_region(ebpf::MM_REGION_SIZE * 2)
+                .unwrap()
+                .1
+                .vm_to_host_buffer(ebpf::MM_REGION_SIZE * 2, 1)
                 .unwrap()
                 .ptr()
                 .addr(),
@@ -1749,7 +1643,10 @@ mod test {
         };
 
         assert_eq!(
-            m.map(AccessType::Load, ebpf::MM_REGION_SIZE * 2, 1)
+            m.find_region(ebpf::MM_REGION_SIZE * 2)
+                .unwrap()
+                .1
+                .vm_to_host_buffer(ebpf::MM_REGION_SIZE * 2, 1)
                 .unwrap()
                 .ptr()
                 .addr(),
@@ -2128,26 +2025,6 @@ mod test {
             store_err_oob.to_string(),
             "Access violation reading 8 bytes at address 0x1000000003 (in unallocated region)"
         );
-    }
-
-    #[test]
-    fn v4_aligned_mapping() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
-
-        let mem = [11, 12];
-        let mapping = unsafe {
-            MemoryMapping::new(
-                vec![MemoryRegion::new(&raw const mem, ebpf::MM_REGION_SIZE)],
-                &config,
-                SBPFVersion::V4,
-            )
-            .unwrap()
-        };
-
-        assert!(matches!(mapping.ty, MemoryMappingType::Aligned(_)));
     }
 
     #[test]
