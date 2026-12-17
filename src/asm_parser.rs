@@ -10,20 +10,18 @@
 
 //! This module parses eBPF assembly language source code.
 
-use alloc::{
-    format,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{format, string::String, vec::Vec};
 use combine::{
     attempt, between,
     char::{alpha_num, char, digit, hex_digit, spaces, string},
-    combine_parse_partial, combine_parser_impl, eof, many, many1, one_of, optional, parse_mode,
-    parser, sep_by, skip_many,
-    stream::state::{SourcePosition, State},
+    combine_parse_partial, combine_parser_impl, many1, one_of, optional, parse_mode, parser,
+    sep_by, skip_many,
+    stream::{
+        state::{SourcePosition, State},
+        Positioned,
+    },
     Parser, Stream,
 };
-use errors::{Errors, Input};
 
 /// Operand of an instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,239 +129,25 @@ parser! {
     }
 }
 
-/// Collects what is wrong at the furthest position reached, like `combine::easy`, which needs `std`.
-mod errors {
-    use alloc::{borrow::Cow, format, string::ToString, vec, vec::Vec};
-    use combine::{
-        error::{ParseError, StreamError, Tracked},
-        stream::{
-            state::{SourcePosition, State},
-            Positioned, Resetable, StreamOnce,
-        },
-    };
-    use core::{
-        cmp::Ordering,
-        fmt::{self, Display, Formatter},
-    };
-
-    #[derive(Clone)]
-    pub struct Input<'a>(pub State<&'a str, SourcePosition>);
-
-    impl<'a> StreamOnce for Input<'a> {
-        type Item = char;
-        type Range = &'a str;
-        type Position = SourcePosition;
-        type Error = Errors;
-
-        fn uncons(&mut self) -> Result<char, Error> {
-            self.0.uncons().map_err(StreamError::into_other)
-        }
-    }
-
-    impl Positioned for Input<'_> {
-        fn position(&self) -> SourcePosition {
-            self.0.position()
-        }
-    }
-
-    impl Resetable for Input<'_> {
-        type Checkpoint = Self;
-
-        fn checkpoint(&self) -> Self {
-            self.clone()
-        }
-
-        fn reset(&mut self, checkpoint: Self) {
-            *self = checkpoint;
-        }
-    }
-
-    #[derive(PartialEq)]
-    pub enum Info {
-        Token(char),
-        Text(Cow<'static, str>),
-    }
-
-    impl Display for Info {
-        fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-            match self {
-                Self::Token(token) => write!(f, "{token:?}"),
-                Self::Text(text) => f.write_str(text),
-            }
-        }
-    }
-
-    #[derive(PartialEq)]
-    pub enum Error {
-        Unexpected(Info),
-        Expected(Info),
-        Message(Info),
-    }
-
-    impl Display for Error {
-        fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-            match self {
-                Self::Unexpected(info) => write!(f, "unexpected {info}"),
-                Self::Expected(info) => write!(f, "expected {info}"),
-                Self::Message(info) => write!(f, "{info}"),
-            }
-        }
-    }
-
-    impl<'a> StreamError<char, &'a str> for Error {
-        fn unexpected_token(token: char) -> Self {
-            Self::Unexpected(Info::Token(token))
-        }
-
-        fn unexpected_range(range: &'a str) -> Self {
-            Self::Unexpected(Info::Text(format!("{range:?}").into()))
-        }
-
-        fn unexpected_message<T: Display>(msg: T) -> Self {
-            Self::Unexpected(Info::Text(msg.to_string().into()))
-        }
-
-        fn unexpected_static_message(msg: &'static str) -> Self {
-            Self::Unexpected(Info::Text(msg.into()))
-        }
-
-        fn expected_token(token: char) -> Self {
-            Self::Expected(Info::Token(token))
-        }
-
-        fn expected_range(range: &'a str) -> Self {
-            Self::Expected(Info::Text(format!("{range:?}").into()))
-        }
-
-        fn expected_message<T: Display>(msg: T) -> Self {
-            Self::Expected(Info::Text(msg.to_string().into()))
-        }
-
-        fn expected_static_message(msg: &'static str) -> Self {
-            Self::Expected(Info::Text(msg.into()))
-        }
-
-        fn message_token(token: char) -> Self {
-            Self::Message(Info::Token(token))
-        }
-
-        fn message_range(range: &'a str) -> Self {
-            Self::Message(Info::Text(format!("{range:?}").into()))
-        }
-
-        fn message_message<T: Display>(msg: T) -> Self {
-            Self::Message(Info::Text(msg.to_string().into()))
-        }
-
-        fn into_other<T: StreamError<char, &'a str>>(self) -> T {
-            T::message_message(self)
-        }
-    }
-
-    #[derive(PartialEq)]
-    pub struct Errors {
-        pub position: SourcePosition,
-        pub errors: Vec<Error>,
-    }
-
-    impl<'a> ParseError<char, &'a str, SourcePosition> for Errors {
-        type StreamError = Error;
-
-        fn empty(position: SourcePosition) -> Self {
-            let errors = Vec::new();
-            Self { position, errors }
-        }
-
-        fn from_error(position: SourcePosition, err: Error) -> Self {
-            let errors = vec![err];
-            Self { position, errors }
-        }
-
-        fn set_position(&mut self, position: SourcePosition) {
-            self.position = position;
-        }
-
-        fn merge(mut self, other: Self) -> Self {
-            // Only keep the errors which are the furthest into the source
-            match self.position.cmp(&other.position) {
-                Ordering::Less => other,
-                Ordering::Greater => self,
-                Ordering::Equal => {
-                    other.errors.into_iter().for_each(|err| self.add(err));
-                    self
-                }
-            }
-        }
-
-        fn add(&mut self, err: Error) {
-            if !self.errors.contains(&err) {
-                self.errors.push(err);
-            }
-        }
-
-        fn set_expected<F: FnOnce(&mut Tracked<Self>)>(
-            tracked: &mut Tracked<Self>,
-            info: Error,
-            f: F,
-        ) {
-            // Replaces everything expected that `f` adds
-            let start = tracked.error.errors.len();
-            f(tracked);
-            let mut index = 0;
-            tracked.error.errors.retain(|err| {
-                index += 1;
-                index <= start || !matches!(err, Error::Expected(_))
-            });
-            tracked.error.add(info);
-        }
-
-        fn clear_expected(&mut self) {
-            self.errors.retain(|err| !matches!(err, Error::Expected(_)));
-        }
-
-        fn is_unexpected_end_of_input(&self) -> bool {
-            self.errors.contains(&Error::end_of_input())
-        }
-
-        fn into_other<T: ParseError<char, &'a str, SourcePosition>>(self) -> T {
-            T::empty(self.position)
-        }
-    }
-}
-
-fn format_parse_error(parse_error: &Errors) -> String {
-    format!(
-        "Parse error at line {} column {}: {}",
-        parse_error.position.line,
-        parse_error.position.column,
-        parse_error
-            .errors
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<String>>()
-            .join(", ")
-    )
-}
-
 /// Parse a string into a list of instructions.
 ///
 /// The instructions are not validated and may have invalid names and operand types.
+/// Errors only have the position of the statement which is wrong, as `combine::easy` needs `std`.
 pub fn parse(input: &str) -> Result<Vec<Statement>, String> {
-    match spaces()
-        .with(many(
-            attempt(label())
-                .or(directive())
-                .or(instruction())
-                .skip(spaces()),
-        ))
-        .skip(eof())
-        .parse(Input(State::with_positioner(
-            input,
-            SourcePosition::default(),
-        ))) {
-        Ok((insts, _)) => Ok(insts),
-        Err(err) => Err(format_parse_error(&err)),
+    let mut input = State::with_positioner(input, SourcePosition::default());
+    let mut statements = Vec::new();
+    let _ = spaces().parse_stream(&mut input);
+    while !input.input.is_empty() {
+        let SourcePosition { line, column } = input.position();
+        let (statement, _) = attempt(label())
+            .or(directive())
+            .or(instruction())
+            .skip(spaces())
+            .parse_stream(&mut input)
+            .map_err(|_| format!("Parse error at line {line} column {column}"))?;
+        statements.push(statement);
     }
+    Ok(statements)
 }
 
 #[cfg(test)]
@@ -847,10 +631,7 @@ exit
         // Unexpected end of input in a register name.
         assert_eq!(
             parse("lsh r"),
-            Err(
-                "Parse error at line 1 column 6: unexpected end of input, expected digit"
-                    .to_string()
-            )
+            Err("Parse error at line 1 column 1".to_string())
         );
     }
 
@@ -859,9 +640,7 @@ exit
         // Unexpected character at end of input.
         assert_eq!(
             parse("exit\n^"),
-            Err(
-                "Parse error at line 2 column 1: unexpected '^', expected letter or digit, expected '_', expected '.', expected whitespaces, expected end of input".to_string()
-            )
+            Err("Parse error at line 2 column 1".to_string())
         );
     }
 
