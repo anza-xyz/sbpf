@@ -3801,13 +3801,12 @@ fn execute_generated_program(prog: &[u8]) -> bool {
             solana_sbpf::static_analysis::Analysis::from_executable(&executable).unwrap();
         println!("result_interpreter={result_interpreter:?}");
         println!("result_jit={result_jit:?}");
-        let stdout = std::io::stdout();
-        analysis
-            .disassemble_register_trace(&mut stdout.lock(), &trace_interpreter)
-            .unwrap();
-        analysis
-            .disassemble_register_trace(&mut stdout.lock(), trace_jit)
-            .unwrap();
+        for trace in [&trace_interpreter, trace_jit] {
+            print!(
+                "{}",
+                std::fmt::from_fn(|f| analysis.disassemble_register_trace(f, trace)),
+            );
+        }
         panic!();
     }
     assert_eq!(instruction_count_interpreter, instruction_count_jit);

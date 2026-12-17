@@ -36,9 +36,9 @@ macro_rules! disasm {
         let loader = BuiltinProgram::new_loader($config);
         let executable = assemble::<TestContextObject>(src, Arc::new(loader)).unwrap();
         let analysis = Analysis::from_executable(&executable).unwrap();
-        let mut reasm = Vec::new();
+        let mut reasm = String::new();
         analysis.disassemble(&mut reasm).unwrap();
-        assert_eq!(src, String::from_utf8(reasm).unwrap());
+        assert_eq!(src, reasm);
     }};
 }
 

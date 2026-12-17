@@ -10,13 +10,16 @@
 
 //! This module parses eBPF assembly language source code.
 
+use alloc::{format, string::String, vec::Vec};
 use combine::{
     attempt, between,
     char::{alpha_num, char, digit, hex_digit, spaces, string},
-    combine_parse_partial, combine_parser_impl,
-    easy::{Error, Errors, Info},
-    eof, many, many1, one_of, optional, parse_mode, parser, sep_by, skip_many,
-    stream::state::{SourcePosition, State},
+    combine_parse_partial, combine_parser_impl, many1, one_of, optional, parse_mode, parser,
+    sep_by, skip_many,
+    stream::{
+        state::{SourcePosition, State},
+        Positioned,
+    },
     Parser, Stream,
 };
 
@@ -126,55 +129,25 @@ parser! {
     }
 }
 
-fn format_info(info: &Info<char, &str>) -> String {
-    match *info {
-        Info::Token(x) => format!("{x:?}"),
-        Info::Range(x) => format!("{x:?}"),
-        Info::Owned(ref x) => x.clone(),
-        Info::Borrowed(x) => x.to_string(),
-    }
-}
-
-fn format_error(error: &Error<char, &str>) -> String {
-    match *error {
-        Error::Unexpected(ref x) => format!("unexpected {}", format_info(x)),
-        Error::Expected(ref x) => format!("expected {}", format_info(x)),
-        Error::Message(ref x) => format_info(x),
-        Error::Other(ref x) => format!("{x:?}"),
-    }
-}
-
-fn format_parse_error(parse_error: &Errors<char, &str, SourcePosition>) -> String {
-    format!(
-        "Parse error at line {} column {}: {}",
-        parse_error.position.line,
-        parse_error.position.column,
-        parse_error
-            .errors
-            .iter()
-            .map(format_error)
-            .collect::<Vec<String>>()
-            .join(", ")
-    )
-}
-
 /// Parse a string into a list of instructions.
 ///
 /// The instructions are not validated and may have invalid names and operand types.
+/// Errors only have the position of the statement which is wrong, as `combine::easy` needs `std`.
 pub fn parse(input: &str) -> Result<Vec<Statement>, String> {
-    match spaces()
-        .with(many(
-            attempt(label())
-                .or(directive())
-                .or(instruction())
-                .skip(spaces()),
-        ))
-        .skip(eof())
-        .easy_parse(State::with_positioner(input, SourcePosition::default()))
-    {
-        Ok((insts, _)) => Ok(insts),
-        Err(err) => Err(format_parse_error(&err)),
+    let mut input = State::with_positioner(input, SourcePosition::default());
+    let mut statements = Vec::new();
+    let _ = spaces().parse_stream(&mut input);
+    while !input.input.is_empty() {
+        let SourcePosition { line, column } = input.position();
+        let (statement, _) = attempt(label())
+            .or(directive())
+            .or(instruction())
+            .skip(spaces())
+            .parse_stream(&mut input)
+            .map_err(|_| format!("Parse error at line {line} column {column}"))?;
+        statements.push(statement);
     }
+    Ok(statements)
 }
 
 #[cfg(test)]
@@ -658,10 +631,7 @@ exit
         // Unexpected end of input in a register name.
         assert_eq!(
             parse("lsh r"),
-            Err(
-                "Parse error at line 1 column 6: unexpected end of input, expected digit"
-                    .to_string()
-            )
+            Err("Parse error at line 1 column 1".to_string())
         );
     }
 
@@ -670,9 +640,7 @@ exit
         // Unexpected character at end of input.
         assert_eq!(
             parse("exit\n^"),
-            Err(
-                "Parse error at line 2 column 1: unexpected '^', expected letter or digit, expected '_', expected '.', expected whitespaces, expected end of input".to_string()
-            )
+            Err("Parse error at line 2 column 1".to_string())
         );
     }
 

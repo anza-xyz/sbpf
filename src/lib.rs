@@ -17,6 +17,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 #![deny(clippy::ptr_as_ptr)]
 
+extern crate alloc;
 extern crate byteorder;
 extern crate combine;
 extern crate hash32;

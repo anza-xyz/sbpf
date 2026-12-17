@@ -22,10 +22,15 @@ use crate::{
     program::{BuiltinProgram, FunctionRegistry, SBPFVersion},
     vm::ContextObject,
 };
-use std::collections::HashMap;
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 
 #[cfg(not(feature = "shuttle-test"))]
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 #[cfg(feature = "shuttle-test")]
 use shuttle::sync::Arc;
@@ -47,8 +52,8 @@ enum InstructionType {
     NoOperand,
 }
 
-fn make_instruction_map(sbpf_version: SBPFVersion) -> HashMap<String, (InstructionType, u8)> {
-    let mut result = HashMap::new();
+fn make_instruction_map(sbpf_version: SBPFVersion) -> BTreeMap<String, (InstructionType, u8)> {
+    let mut result = BTreeMap::new();
 
     let alu_binary_ops = [
         ("add", ebpf::BPF_ADD),
@@ -274,7 +279,7 @@ fn insn(opc: u8, dst: i64, src: i64, off: i64, imm: i64) -> Result<Insn, String>
 
 fn resolve_label(
     insn_ptr: usize,
-    labels: &HashMap<&str, usize>,
+    labels: &BTreeMap<&str, usize>,
     label: &str,
 ) -> Result<i64, String> {
     labels
@@ -329,7 +334,7 @@ pub fn assemble<C: ContextObject>(
     let instruction_map = make_instruction_map(sbpf_version);
     let mut insn_ptr = 0;
     let mut function_registry = FunctionRegistry::default();
-    let mut labels = HashMap::new();
+    let mut labels = BTreeMap::new();
     labels.insert("entrypoint", 0);
     for statement in statements.iter() {
         match statement {
