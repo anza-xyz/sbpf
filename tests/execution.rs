@@ -4632,6 +4632,132 @@ fn test_jmp32_sbpfv0() {
     }
 }
 
+/// Run unverified programs which jump to before the text, with every budget around the failing
+/// instruction, on the parrot interpreter.
+///
+/// The verifier rejects these programs. Expect what the interpreter does with them. It is also run
+/// when `debug_assertions` are off, as it panics on the overflow of the negative `pc`.
+#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+fn check_jump_before_text(targets: &[Option<i64>]) {
+    use solana_sbpf::vm::{CallFrame, ExecutionMode};
+    let insn = |opc: u8, dst: u8, src: u8, off: i16, imm: i32| {
+        let mut bytes = [opc, dst | src << 4, 0, 0, 0, 0, 0, 0];
+        bytes[2..4].copy_from_slice(&off.to_le_bytes());
+        bytes[4..].copy_from_slice(&imm.to_le_bytes());
+        bytes
+    };
+    let modes: &[bool] = if cfg!(debug_assertions) {
+        &[false]
+    } else {
+        &[true, false]
+    };
+    // The jump is the third instruction, and the one after it exits.
+    const JUMP_PC: i64 = 2;
+    for version in [
+        SBPFVersion::V0,
+        SBPFVersion::V1,
+        SBPFVersion::V2,
+        SBPFVersion::V3,
+        SBPFVersion::V4,
+    ] {
+        let config = Config {
+            enabled_sbpf_versions: version..=version,
+            ..Config::default()
+        };
+        let mut jumps = vec![
+            ("ja", ebpf::JA, 0, 0, 0, true),
+            ("jeq imm", ebpf::JEQ64_IMM, 0, 0, 0x33, true),
+            ("jeq reg", ebpf::JEQ64_REG, 0, 1, 0, true),
+            ("jeq same reg", ebpf::JEQ64_REG, 0, 0, 0, true),
+            ("jne imm, not taken", ebpf::JNE64_IMM, 0, 0, 0x33, false),
+        ];
+        if version >= SBPFVersion::V3 {
+            jumps.push(("jeq32 imm", ebpf::JEQ32_IMM, 0, 0, 0x33, true));
+        }
+        for (name, opc, dst, src, imm, taken) in jumps {
+            for target in targets {
+                let off = match target {
+                    Some(target) => (target - JUMP_PC - 1) as i16,
+                    None => i16::MIN,
+                };
+                let target = JUMP_PC + 1 + off as i64;
+                let program = [
+                    insn(ebpf::MOV64_IMM, 0, 0, 0, 0x33),
+                    insn(ebpf::MOV64_IMM, 1, 0, 0, 0x33),
+                    insn(opc, dst, src, off, imm),
+                    insn(ebpf::EXIT, 0, 0, 0, 0),
+                ]
+                .concat();
+                let executable = Executable::<TestContextObject>::from_text_bytes(
+                    &program,
+                    Arc::new(BuiltinProgram::new_loader(config.clone())),
+                    version,
+                    FunctionRegistry::default(),
+                )
+                .unwrap();
+                executable.parrot_compile().unwrap();
+                // The two moves, the jump, and the instruction jumped to.
+                for budget in 0..=6u64 {
+                    let expected = if !taken && budget >= 4 {
+                        (4, "Ok(51)".to_string(), None)
+                    } else if taken && target < 0 && budget >= 4 {
+                        (4, "Err(ExecutionOverrun)".to_string(), Some(target as u64))
+                    } else {
+                        let pc = if taken && target < 0 && budget == 3 {
+                            target as u64
+                        } else if taken && target >= 0 {
+                            budget % 3
+                        } else {
+                            budget
+                        };
+                        (budget, "Err(ExceededMaxInstructions)".to_string(), Some(pc))
+                    };
+                    for &interpreted in modes {
+                        let mut context_object = TestContextObject::new(budget);
+                        create_vm!(vm, &executable, &mut context_object, stack, heap, vec![]);
+                        let mut mode = if interpreted {
+                            ExecutionMode::Interpreted
+                        } else {
+                            ExecutionMode::ParrotInterpreted
+                        };
+                        let mut call_frames =
+                            vec![CallFrame::default(); Config::default().max_call_depth];
+                        let (count, result) =
+                            vm.execute_program(&executable, &mut mode, &mut call_frames);
+                        let pc = expected.2.map(|_| vm.registers[11]);
+                        assert_eq!(
+                            (count, format!("{result:?}"), pc),
+                            expected,
+                            "{version:?} {name} off {off} budget {budget} interpreted {interpreted}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[test]
+fn test_jump_before_text() {
+    // Target 0 is valid, a loop that runs out of budget.
+    check_jump_before_text(&[
+        Some(0),
+        Some(-1),
+        Some(-2),
+        Some(-3),
+        Some(-100),
+        Some(-32000),
+    ]);
+}
+
+// Separate from the above as this once crashed the process.
+#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[test]
+fn test_jump_before_text_min_offset() {
+    check_jump_before_text(&[None]);
+}
+
 #[test]
 fn test_lddw_exceeding_budget() {
     // `lddw` counts as one instruction over two slots, which the meter must not count until the

@@ -11,7 +11,6 @@ use crate::program::{JitProgram, SBPFVersion};
 use crate::vm::{Config, ContextObject, EbpfVm};
 use dynasmrt::{DynasmApi, DynasmLabelApi};
 use std::convert::TryFrom;
-use std::num::NonZeroU64;
 
 /// Run `executable` starting at `vm.registers[11]`, with `vm.previous_instruction_meter` as the
 /// budget.
@@ -163,8 +162,10 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
             clobber_abi("sysv64")
         );
     }
-    let last_pc = last_pc_address.wrapping_sub(bpf.as_ptr() as u64)
-        / const { NonZeroU64::new(ebpf::INSN_SIZE as u64).unwrap() };
+    // Signed, as the address is before the text after a jump to before it.
+    let last_pc = (last_pc_address.wrapping_sub(bpf.as_ptr() as u64) as i64)
+        .checked_div(ebpf::INSN_SIZE as i64)
+        .unwrap() as u64;
     finish_execution(vm, exit_code as i8, remaining, r0, last_pc);
 }
 
