@@ -12,7 +12,6 @@ pub struct ConfigTemplate {
     enable_symbol_and_section_labels: bool,
     sanitize_user_provided_values: bool,
     pub sbpf_version: SBPFVersion,
-    aligned_memory_mapping: bool,
 }
 
 impl<'a> Arbitrary<'a> for ConfigTemplate {
@@ -36,7 +35,6 @@ impl<'a> Arbitrary<'a> for ConfigTemplate {
             enable_symbol_and_section_labels: bools & (1 << 1) != 0,
             sanitize_user_provided_values: bools & (1 << 3) != 0,
             sbpf_version,
-            aligned_memory_mapping: bools & (1 << 10) != 0,
         })
     }
 
@@ -56,8 +54,7 @@ impl From<ConfigTemplate> for Config {
             noop_instruction_rate,
             enable_symbol_and_section_labels,
             sanitize_user_provided_values,
-            sbpf_version,
-            aligned_memory_mapping,
+            sbpf_version: _,
         } = template;
         Config {
             max_call_depth,
@@ -65,7 +62,6 @@ impl From<ConfigTemplate> for Config {
             enable_symbol_and_section_labels,
             noop_instruction_rate,
             sanitize_user_provided_values,
-            aligned_memory_mapping: sbpf_version > SBPFVersion::V3 || aligned_memory_mapping,
             ..Default::default()
         }
     }

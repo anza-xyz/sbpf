@@ -1106,18 +1106,12 @@ mod test {
 
     #[test]
     fn test_map_empty() {
-        for aligned_memory_mapping in [false, true] {
-            let config = Config {
-                aligned_memory_mapping,
-                ..Config::default()
-            };
-            let m =
-                unsafe { MemoryMapping::from_regions(vec![], &config, SBPFVersion::V3) }.unwrap();
-            assert_error!(
-                m.map(AccessType::Load, ebpf::MM_REGION_SIZE, 8),
-                "AccessViolation"
-            );
-        }
+        let config = Config::default();
+        let m = unsafe { MemoryMapping::from_regions(vec![], &config, SBPFVersion::V3) }.unwrap();
+        assert_error!(
+            m.map(AccessType::Load, ebpf::MM_REGION_SIZE, 8),
+            "AccessViolation"
+        );
     }
 
     #[test]
@@ -1167,10 +1161,7 @@ mod test {
 
     #[test]
     fn test_unaligned_map_overlap() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let mem1 = [1, 2, 3, 4];
         let mem2 = [5, 6];
         assert_error!(
@@ -1204,10 +1195,7 @@ mod test {
 
     #[test]
     fn test_unaligned_map() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let mut mem1 = [11];
         let mem2 = [22, 22];
         let mem3 = [33];
@@ -1301,10 +1289,7 @@ mod test {
 
     #[test]
     fn test_unaligned_region() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
 
         let mut mem1 = [0xFF; 4];
         let mem2 = [0xDD; 4];
@@ -1376,10 +1361,7 @@ mod test {
 
     #[test]
     fn test_unaligned_map_load() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let mem1 = [0x11, 0x22];
         let mem2 = [0x33];
         let mut m = unsafe {
@@ -1404,10 +1386,7 @@ mod test {
 
     #[test]
     fn test_unaligned_map_store() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let mut mem1 = [0xff, 0xff];
         let mut mem2 = [0xff];
         let mut m = unsafe {
@@ -1433,10 +1412,7 @@ mod test {
 
     #[test]
     fn test_unaligned_map_store_out_of_bounds() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
 
         let mut mem1 = [0xFF];
         let mut m = unsafe {
@@ -1472,10 +1448,7 @@ mod test {
 
     #[test]
     fn test_unaligned_map_load_out_of_bounds() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
 
         let mem1 = [0xff];
         let mut m = unsafe {
@@ -1513,10 +1486,7 @@ mod test {
     #[test]
     #[should_panic(expected = "AccessViolation")]
     fn test_store_readonly() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let mut mem1 = [0xff, 0xff];
         let mem2 = [0xff, 0xff];
         let m = unsafe {
@@ -1535,10 +1505,7 @@ mod test {
 
     #[test]
     fn test_unaligned_map_replace_region() {
-        let config = Config {
-            aligned_memory_mapping: false,
-            ..Config::default()
-        };
+        let config = Config::default();
         let mem1 = [11];
         let mem2 = [22, 22];
         let mem3 = [33];
@@ -1841,181 +1808,163 @@ mod test {
 
     #[test]
     fn test_access_violation_handler_map() {
-        for aligned_memory_mapping in [true, false] {
-            let config = Config {
-                aligned_memory_mapping,
-                ..Config::default()
-            };
-            let original = [11, 22];
-            let copied = Rc::new(RefCell::new(Vec::new()));
-            let mut regions = vec![MemoryRegion::new(&raw const original, ebpf::MM_REGION_SIZE)];
-            regions[0].access_violation_handler_payload = Some(0);
+        let config = Config::default();
+        let original = [11, 22];
+        let copied = Rc::new(RefCell::new(Vec::new()));
+        let mut regions = vec![MemoryRegion::new(&raw const original, ebpf::MM_REGION_SIZE)];
+        regions[0].access_violation_handler_payload = Some(0);
 
-            let c = Rc::clone(&copied);
-            let mut context_object = TestContextObject::new(0);
-            context_object.memory_mapping =
-                unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
-            context_object.access_violation_handler =
-                Some(Box::new(move |_, region, _, _, _, _| {
-                    let mut vec = c.borrow_mut();
-                    vec.extend_from_slice(&original);
-                    // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
-                    unsafe { region.redirect(&raw mut vec[..]) };
-                }));
+        let c = Rc::clone(&copied);
+        let mut context_object = TestContextObject::new(0);
+        context_object.memory_mapping =
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+        context_object.access_violation_handler = Some(Box::new(move |_, region, _, _, _, _| {
+            let mut vec = c.borrow_mut();
+            vec.extend_from_slice(&original);
+            // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
+            unsafe { region.redirect(&raw mut vec[..]) };
+        }));
 
-            assert_eq!(
-                map_with_access_violation_handler(
-                    &mut context_object,
-                    AccessType::Load,
-                    ebpf::MM_REGION_SIZE,
-                    1,
-                )
-                .unwrap()
-                .ptr()
-                .addr(),
-                original.as_ptr().addr()
-            );
-            assert_eq!(
-                map_with_access_violation_handler(
-                    &mut context_object,
-                    AccessType::Store,
-                    ebpf::MM_REGION_SIZE,
-                    1,
-                )
-                .unwrap()
-                .ptr()
-                .addr(),
-                copied.borrow().as_ptr().addr()
-            );
-        }
+        assert_eq!(
+            map_with_access_violation_handler(
+                &mut context_object,
+                AccessType::Load,
+                ebpf::MM_REGION_SIZE,
+                1,
+            )
+            .unwrap()
+            .ptr()
+            .addr(),
+            original.as_ptr().addr()
+        );
+        assert_eq!(
+            map_with_access_violation_handler(
+                &mut context_object,
+                AccessType::Store,
+                ebpf::MM_REGION_SIZE,
+                1,
+            )
+            .unwrap()
+            .ptr()
+            .addr(),
+            copied.borrow().as_ptr().addr()
+        );
     }
 
     #[test]
     fn test_access_violation_handler_load_store() {
-        for aligned_memory_mapping in [true, false] {
-            let config = Config {
-                aligned_memory_mapping,
-                ..Config::default()
-            };
-            let loader = std::sync::Arc::new(BuiltinProgram::new_mock());
-            let original = [11, 22];
-            let copied = Rc::new(RefCell::new(Vec::new()));
-            let mut regions = vec![MemoryRegion::new(&raw const original, ebpf::MM_REGION_SIZE)];
-            regions[0].access_violation_handler_payload = Some(0);
+        let config = Config::default();
+        let loader = std::sync::Arc::new(BuiltinProgram::new_mock());
+        let original = [11, 22];
+        let copied = Rc::new(RefCell::new(Vec::new()));
+        let mut regions = vec![MemoryRegion::new(&raw const original, ebpf::MM_REGION_SIZE)];
+        regions[0].access_violation_handler_payload = Some(0);
 
-            let c = Rc::clone(&copied);
-            let mut context_object = TestContextObject::new(0);
-            context_object.memory_mapping =
-                unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
-            context_object.access_violation_handler =
-                Some(Box::new(move |_, region, _, _, _, _| {
-                    let mut vec = c.borrow_mut();
-                    vec.extend_from_slice(&original);
-                    // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
-                    unsafe { region.redirect(&raw mut vec[..]) };
-                }));
-            let mut vm = EbpfVm::new(
-                loader,
-                *config.enabled_sbpf_versions.end(),
-                &mut context_object,
-                0,
-            );
+        let c = Rc::clone(&copied);
+        let mut context_object = TestContextObject::new(0);
+        context_object.memory_mapping =
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+        context_object.access_violation_handler = Some(Box::new(move |_, region, _, _, _, _| {
+            let mut vec = c.borrow_mut();
+            vec.extend_from_slice(&original);
+            // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
+            unsafe { region.redirect(&raw mut vec[..]) };
+        }));
+        let mut vm = EbpfVm::new(
+            loader,
+            *config.enabled_sbpf_versions.end(),
+            &mut context_object,
+            0,
+        );
 
-            assert_eq!(
-                vm.memory()
-                    .map(AccessType::Load, ebpf::MM_REGION_SIZE, 1)
-                    .unwrap()
-                    .ptr()
-                    .addr(),
-                original.as_ptr().addr()
-            );
-            assert_eq!(
-                vm.memory()
-                    .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
-                    .unwrap(),
-                11
-            );
-            assert_eq!(
-                vm.memory()
-                    .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE + 1)
-                    .unwrap(),
-                22
-            );
-            assert!(copied.borrow().is_empty());
+        assert_eq!(
+            vm.memory()
+                .map(AccessType::Load, ebpf::MM_REGION_SIZE, 1)
+                .unwrap()
+                .ptr()
+                .addr(),
+            original.as_ptr().addr()
+        );
+        assert_eq!(
+            vm.memory()
+                .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
+                .unwrap(),
+            11
+        );
+        assert_eq!(
+            vm.memory()
+                .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE + 1)
+                .unwrap(),
+            22
+        );
+        assert!(copied.borrow().is_empty());
 
-            MemoryMapping::store_second_attempt(
-                33u8,
-                ebpf::MM_REGION_SIZE,
-                vm.encrypted_host_address(),
-            );
-            assert_eq!(original[0], 11);
-            assert_eq!(
-                vm.memory()
-                    .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
-                    .unwrap(),
-                33
-            );
-            assert_eq!(
-                vm.memory()
-                    .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE + 1)
-                    .unwrap(),
-                22
-            );
-        }
+        MemoryMapping::store_second_attempt(
+            33u8,
+            ebpf::MM_REGION_SIZE,
+            vm.encrypted_host_address(),
+        );
+        assert_eq!(original[0], 11);
+        assert_eq!(
+            vm.memory()
+                .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
+                .unwrap(),
+            33
+        );
+        assert_eq!(
+            vm.memory()
+                .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE + 1)
+                .unwrap(),
+            22
+        );
     }
 
     #[test]
     fn test_access_violation_handler_region_id() {
-        for aligned_memory_mapping in [true, false] {
-            let config = Config {
-                aligned_memory_mapping,
-                ..Config::default()
-            };
-            let loader = std::sync::Arc::new(BuiltinProgram::new_mock());
-            let original1 = [11, 22];
-            let original2 = [33, 44];
-            let copied = Rc::new(RefCell::new(Vec::new()));
+        let config = Config::default();
+        let loader = std::sync::Arc::new(BuiltinProgram::new_mock());
+        let original1 = [11, 22];
+        let original2 = [33, 44];
+        let copied = Rc::new(RefCell::new(Vec::new()));
 
-            let mut regions = vec![
-                MemoryRegion::new(&raw const original1, ebpf::MM_REGION_SIZE),
-                MemoryRegion::new(&raw const original2, ebpf::MM_REGION_SIZE * 2),
-            ];
-            regions[0].access_violation_handler_payload = Some(42);
+        let mut regions = vec![
+            MemoryRegion::new(&raw const original1, ebpf::MM_REGION_SIZE),
+            MemoryRegion::new(&raw const original2, ebpf::MM_REGION_SIZE * 2),
+        ];
+        regions[0].access_violation_handler_payload = Some(42);
 
-            let c = Rc::clone(&copied);
-            let mut context_object = TestContextObject::new(0);
-            context_object.memory_mapping =
-                unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
-            context_object.access_violation_handler =
-                Some(Box::new(move |_, region, _, _, _, _| {
-                    // check that the argument passed to MemoryRegion::new is then passed to the
-                    // callback
-                    assert_eq!(region.access_violation_handler_payload, Some(42));
-                    let mut vec = c.borrow_mut();
-                    vec.extend_from_slice(&original1);
-                    // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
-                    unsafe { region.redirect(&raw mut vec[..]) };
-                }));
-            let mut vm = EbpfVm::new(
-                loader,
-                *config.enabled_sbpf_versions.end(),
-                &mut context_object,
-                0,
-            );
+        let c = Rc::clone(&copied);
+        let mut context_object = TestContextObject::new(0);
+        context_object.memory_mapping =
+            unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V3).unwrap() };
+        context_object.access_violation_handler = Some(Box::new(move |_, region, _, _, _, _| {
+            // check that the argument passed to MemoryRegion::new is then passed to the
+            // callback
+            assert_eq!(region.access_violation_handler_payload, Some(42));
+            let mut vec = c.borrow_mut();
+            vec.extend_from_slice(&original1);
+            // SAFETY: `c` is kept alive by the handler for as long as the mapping is.
+            unsafe { region.redirect(&raw mut vec[..]) };
+        }));
+        let mut vm = EbpfVm::new(
+            loader,
+            *config.enabled_sbpf_versions.end(),
+            &mut context_object,
+            0,
+        );
 
-            MemoryMapping::store_second_attempt(
-                55u8,
-                ebpf::MM_REGION_SIZE,
-                vm.encrypted_host_address(),
-            );
-            assert_eq!(original1[0], 11);
-            assert_eq!(
-                vm.memory()
-                    .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
-                    .unwrap(),
-                55
-            );
-        }
+        MemoryMapping::store_second_attempt(
+            55u8,
+            ebpf::MM_REGION_SIZE,
+            vm.encrypted_host_address(),
+        );
+        assert_eq!(original1[0], 11);
+        assert_eq!(
+            vm.memory()
+                .load_first_attempt::<u8>(ebpf::MM_REGION_SIZE)
+                .unwrap(),
+            55
+        );
     }
 
     #[test]
@@ -2115,35 +2064,29 @@ mod test {
 
     #[test]
     fn test_regression_initialize_flushes_mapping_cache() {
-        for aligned in [true, false] {
-            let config = Config {
-                aligned_memory_mapping: aligned,
-                ..Config::default()
-            };
-            let (a, b, c) = ([0xaau8; 8], [0xbbu8; 8], [0xccu8; 8]);
-            let mut mapping = unsafe {
-                MemoryMapping::from_regions(
-                    vec![
-                        MemoryRegion::new(&raw const a[..], MM_REGION_SIZE),
-                        MemoryRegion::new(&raw const b[..], 2 * MM_REGION_SIZE),
-                        MemoryRegion::new(&raw const c[..], 3 * MM_REGION_SIZE),
-                    ],
-                    &config,
-                    SBPFVersion::V3,
-                )
-            }
-            .unwrap();
-            let can_read = |m: &MemoryMapping, addr| {
-                matches!(m.map(AccessType::Load, addr, 8), StableResult::Ok(_))
-            };
-
-            assert!(can_read(&mapping, 2 * MM_REGION_SIZE));
-            unsafe {
-                mapping.get_regions_mut()[0] =
-                    MemoryRegion::new(&raw const a[..], 4 * MM_REGION_SIZE);
-            }
-            mapping.initialize().unwrap();
-            assert!(can_read(&mapping, 2 * MM_REGION_SIZE));
+        let config = Config::default();
+        let (a, b, c) = ([0xaau8; 8], [0xbbu8; 8], [0xccu8; 8]);
+        let mut mapping = unsafe {
+            MemoryMapping::from_regions(
+                vec![
+                    MemoryRegion::new(&raw const a[..], MM_REGION_SIZE),
+                    MemoryRegion::new(&raw const b[..], 2 * MM_REGION_SIZE),
+                    MemoryRegion::new(&raw const c[..], 3 * MM_REGION_SIZE),
+                ],
+                &config,
+                SBPFVersion::V3,
+            )
         }
+        .unwrap();
+        let can_read = |m: &MemoryMapping, addr| {
+            matches!(m.map(AccessType::Load, addr, 8), StableResult::Ok(_))
+        };
+
+        assert!(can_read(&mapping, 2 * MM_REGION_SIZE));
+        unsafe {
+            mapping.get_regions_mut()[0] = MemoryRegion::new(&raw const a[..], 4 * MM_REGION_SIZE);
+        }
+        mapping.initialize().unwrap();
+        assert!(can_read(&mapping, 2 * MM_REGION_SIZE));
     }
 }
