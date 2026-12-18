@@ -453,6 +453,11 @@ impl<C: ContextObject> Executable<C> {
             )?;
             0
         };
+        // An empty text has no valid entrypoint. It is accepted with the default one, and left for
+        // the verifier to reject.
+        if entry_pc != 0 && entry_pc >= text_bytes.len() / ebpf::INSN_SIZE {
+            return Err(ElfError::EntrypointOutOfBounds);
+        }
         Ok(Self {
             sbpf_version,
             ro_storage: RoStorage::Elf {
