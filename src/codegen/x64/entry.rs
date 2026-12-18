@@ -6,7 +6,7 @@ use crate::codegen::host;
 use crate::codegen::{finish_execution, initial_meter};
 use crate::ebpf;
 use crate::elf::Executable;
-use crate::memory_region::MemoryMapping;
+use crate::memory_region::MappingHeader;
 use crate::program::{JitProgram, SBPFVersion};
 use crate::vm::{Config, ContextObject, EbpfVm};
 use dynasmrt::{DynasmApi, DynasmLabelApi};
@@ -67,7 +67,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         k: stack_check_k,
         switch: stack_check_switch,
     } = fast_stack_access(vm, config, version);
-    let memory: *mut MemoryMapping = vm.context().active_mapping();
+    let memory = std::ptr::from_mut(vm.context().active_mapping()).cast();
     vm.memory_mapping = memory;
     let mut frame = Frame {
         vm: std::ptr::from_mut(vm).cast(),
@@ -322,7 +322,7 @@ pub(super) struct Frame {
     ///
     /// This allows memory operations reference this field directly without having to suffer a
     /// dependent-load through the `vm` field.
-    pub(super) memory: *mut MemoryMapping,
+    pub(super) memory: *mut MappingHeader,
     /// Where `terminate` jumps to. Set up by [`SupportingCode::entry_point`].
     pub(super) exit: *const u8,
     /// The address of the instruction following the target of the call (or the call just executed)

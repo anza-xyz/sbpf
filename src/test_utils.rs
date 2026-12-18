@@ -31,7 +31,7 @@ pub struct TestContextObject {
     /// Maximal amount of instructions which still can be executed
     pub remaining: u64,
     /// The memory mapping
-    pub memory_mapping: MemoryMapping,
+    pub memory_mapping: Box<MemoryMapping>,
     /// Invoked by [`ContextObject::handle_access_violation`], if set.
     pub access_violation_handler: Option<TestAccessViolationHandler>,
 }
@@ -317,7 +317,7 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
     stack: &'a mut AlignedMemory<{ HOST_ALIGN }>,
     heap: &'a mut AlignedMemory<{ HOST_ALIGN }>,
     additional_regions: Vec<MemoryRegion>,
-) -> Result<MemoryMapping, EbpfError> {
+) -> Result<Box<MemoryMapping>, EbpfError> {
     let config = executable.get_config();
     let sbpf_version = executable.get_sbpf_version();
 

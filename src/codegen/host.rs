@@ -5,7 +5,7 @@ use super::generate::Reg;
 use crate::aligned_memory::Pod;
 use crate::ebpf;
 use crate::error::{EbpfError, ProgramResult};
-use crate::memory_region::MemoryMapping;
+use crate::memory_region::{MappingHeader, MemoryMapping};
 use crate::program::{BuiltinFunction, FunctionRegistry, SBPFVersion};
 use crate::vm::{ContextObject, EbpfVm};
 
@@ -200,9 +200,11 @@ impl AccessSize {
     /// The first attempt of a load of this size.
     pub(super) fn load_first_attempt(
         self,
-    ) -> host_abi!(fn(&mut MemoryMapping, u64) -> HostCallResult) {
+    ) -> host_abi!(fn(*mut MappingHeader, u64) -> HostCallResult) {
         host_abi! {
-            fn load<T: Pod + Into<u64>>(memory: &mut MemoryMapping, vm_addr: u64) -> HostCallResult {
+            fn load<T: Pod + Into<u64>>(memory: *mut MappingHeader, vm_addr: u64) -> HostCallResult {
+                // SAFETY: The VM's memory mapping is live while its program runs.
+                let memory = unsafe { memory_mapping(memory) };
                 match memory.load_first_attempt::<T>(vm_addr) {
                     Some(value) => HostCallResult::ok(value),
                     None => HostCallResult::failed(),
@@ -218,9 +220,11 @@ impl AccessSize {
     }
 
     /// The first attempt of a store of this size.
-    pub(super) fn store_first_attempt(self) -> host_abi!(fn(&mut MemoryMapping, u64, u64) -> bool) {
+    pub(super) fn store_first_attempt(self) -> host_abi!(fn(*mut MappingHeader, u64, u64) -> bool) {
         host_abi! {
-            fn store<T: Pod>(memory: &mut MemoryMapping, vm_addr: u64, value: u64) -> bool {
+            fn store<T: Pod>(memory: *mut MappingHeader, vm_addr: u64, value: u64) -> bool {
+                // SAFETY: The VM's memory mapping is live while its program runs.
+                let memory = unsafe { memory_mapping(memory) };
                 memory.store_first_attempt::<T>(T::truncated_from(value), vm_addr)
             }
         }
@@ -231,6 +235,10 @@ impl AccessSize {
             Self::DW => store::<u64>,
         }
     }
+}
+
+unsafe fn memory_mapping<'a>(memory: *mut MappingHeader) -> &'a mut MemoryMapping {
+    &mut *(std::ptr::slice_from_raw_parts_mut(memory, (*memory).regions_len) as *mut MemoryMapping)
 }
 
 type DummyContextObject = crate::static_analysis::DummyContextObject;

@@ -8,7 +8,14 @@ use crate::{
     vm::{Config, ContextObject, EncryptedHostAddressToEbpfVm},
 };
 use std::fmt::Formatter;
-use std::{array, cell::UnsafeCell, fmt, mem, ops::Range, ptr};
+use std::{
+    alloc::{self, Layout},
+    array,
+    cell::UnsafeCell,
+    fmt, mem,
+    ops::Range,
+    ptr,
+};
 
 /// Types that can be used as backing memory for memory mappings.
 ///
@@ -218,6 +225,7 @@ unsafe impl HostMemoryObject for HostBuffer {
 
 /// Memory region for bounds checking and address translation
 #[derive(Eq, PartialEq, Clone)]
+#[repr(C)]
 pub struct MemoryRegion {
     host: HostBuffer,
     /// start virtual address
@@ -231,9 +239,9 @@ pub enum MemoryRegionField {
     /// MemoryRegion::host.mutable()
     WritableFlag = mem::offset_of!(MemoryRegion, host) as isize,
     /// MemoryRegion::host.ptr()
-    HostAddress = 8,
+    HostAddress = 8 + mem::offset_of!(MemoryRegion, host) as isize,
     /// MemoryRegion::host.len()
-    Length = 16,
+    Length = 16 + mem::offset_of!(MemoryRegion, host) as isize,
     /// MemoryRegion::vm_addr
     VmAddress = mem::offset_of!(MemoryRegion, vm_addr) as isize,
 }
@@ -505,13 +513,16 @@ impl AlignedMemoryMapping {
     }
 }
 
-/// Maps virtual memory to host memory, finding regions with an eytzinger search.
-pub struct MemoryMapping {
+/// The supporting information for [`MemoryMapping`].
+pub(crate) struct MappingHeader {
     initialized: bool,
     /// Executable sbpf_version
     sbpf_version: SBPFVersion,
     max_call_depth: i64,
     stack_frame_size: i64,
+    /// The length of [`MemoryMapping::regions`].
+    #[cfg_attr(not(target_arch = "x86_64"), expect(dead_code))]
+    pub(crate) regions_len: usize,
 
     /// Cache of the recent lookups.
     cache: UnsafeCell<MappingCache>,
@@ -519,48 +530,78 @@ pub struct MemoryMapping {
     region_index_lookup: Box<[usize]>,
     /// The regions' `vm_addr` fields in Eytzinger order.
     region_addresses: Box<[u64]>,
+}
 
-    regions: Box<[MemoryRegion]>,
+impl MappingHeader {
+    pub(crate) const LAYOUT: Layout =
+        match Layout::new::<MappingHeader>().align_to(mem::align_of::<MemoryRegion>()) {
+            Ok(layout) => layout.pad_to_align(),
+            Err(_) => panic!("MemoryMapping header is too large"),
+        };
+}
+
+/// Maps virtual memory to host memory, finding regions with an eytzinger search.
+///
+/// The number of regions is fixed when the mapping is created. A mapping is constructed by
+/// allocating it with [`Self::new`], setting its regions with [`Self::get_regions_mut`], and
+/// checking them with [`Self::initialize`].
+#[repr(C)]
+pub struct MemoryMapping {
+    header: MappingHeader,
+    regions: [MemoryRegion],
 }
 
 impl fmt::Debug for MemoryMapping {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoryMapping")
-            .field("max_call_depth", &self.max_call_depth)
-            .field("stack_frame_size", &self.stack_frame_size)
-            .field("sbpf_version", &self.sbpf_version)
-            .field("regions", &self.regions)
-            .field("cache", &self.cache)
+            .field("max_call_depth", &self.header.max_call_depth)
+            .field("stack_frame_size", &self.header.stack_frame_size)
+            .field("sbpf_version", &self.header.sbpf_version)
+            .field("regions", &&self.regions)
+            .field("cache", &self.header.cache)
             .finish()
     }
 }
 
 impl MemoryMapping {
-    /// Offset to the word containing the pointer to `[MemoryRegions]`.
-    #[cfg_attr(
-        not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")),
-        expect(dead_code)
-    )]
-    pub(crate) const REGIONS_OFFSET: usize = mem::offset_of!(MemoryMapping, regions);
-
     /// Creates an initialized mapping of `len` empty regions.
     ///
     /// Each region is placed at the start of their corresponding aligned slot.
-    pub fn new(len: usize, config: &Config, sbpf_version: SBPFVersion) -> Self {
+    pub fn new(len: usize, config: &Config, sbpf_version: SBPFVersion) -> Box<Self> {
         debug_assert!(config.aligned_region_size.is_power_of_two());
         let virtual_address_bits = config.aligned_region_size.trailing_zeros();
-        let regions = (0..len)
-            .map(|index| MemoryRegion::new_empty((index as u64).wrapping_shl(virtual_address_bits)))
-            .collect::<Box<[_]>>();
-        let mut mapping = Self {
-            initialized: true,
-            sbpf_version,
-            max_call_depth: config.max_call_depth as i64,
-            stack_frame_size: config.stack_frame_size as i64,
-            cache: UnsafeCell::new(MappingCache::new()),
-            region_index_lookup: vec![0; len].into_boxed_slice(),
-            region_addresses: vec![0; len].into_boxed_slice(),
-            regions,
+        let layout = Layout::array::<MemoryRegion>(len)
+            .and_then(|regions| MappingHeader::LAYOUT.extend(regions))
+            .expect("too many memory regions")
+            .0
+            .pad_to_align();
+        // SAFETY: `layout` is not zero-sized, it includes the `MappingHeader`.
+        let data = unsafe { alloc::alloc(layout) };
+        if data.is_null() {
+            alloc::handle_alloc_error(layout);
+        }
+        // Unintuitively, the length of the slice is the number of the regions.
+        let mapping = ptr::slice_from_raw_parts_mut(data, len) as *mut Self;
+        let mut mapping = unsafe {
+            let first_region = (&raw mut (*mapping).regions).cast::<MemoryRegion>();
+            for index in 0..len {
+                first_region.add(index).write(MemoryRegion::new_empty(
+                    (index as u64).wrapping_shl(virtual_address_bits),
+                ));
+            }
+            (&raw mut (*mapping).header).write(MappingHeader {
+                initialized: true,
+                sbpf_version,
+                max_call_depth: config.max_call_depth as i64,
+                stack_frame_size: config.stack_frame_size as i64,
+                regions_len: len,
+                cache: UnsafeCell::new(MappingCache::new()),
+                region_index_lookup: vec![0; len].into_boxed_slice(),
+                region_addresses: vec![0; len].into_boxed_slice(),
+            });
+            // SAFETY: `mapping` points to an allocation with the layout of a `MemoryMapping`
+            // with `len` regions, which is initialized field by field before `Box::from_raw`.
+            Box::from_raw(mapping)
         };
         // The regions are sorted and do not overlap by construction.
         mapping.construct_eytzinger_order(0, 0);
@@ -579,7 +620,7 @@ impl MemoryMapping {
         regions: Vec<MemoryRegion>,
         config: &Config,
         sbpf_version: SBPFVersion,
-    ) -> Result<Self, EbpfError> {
+    ) -> Result<Box<Self>, EbpfError> {
         let mut mapping = Self::new(regions.len(), config, sbpf_version);
         // SAFETY: contract delegated to caller.
         unsafe { mapping.get_regions_mut().clone_from_slice(&regions) }
@@ -612,7 +653,7 @@ impl MemoryMapping {
     /// Same as [`MemoryMapping::map`], with simpler ABI.
     #[inline(always)]
     fn map_fast(&self, access_type: AccessType, vm_addr: u64, len: u64) -> Option<HostBuffer> {
-        debug_assert!(self.initialized);
+        debug_assert!(self.header.initialized);
         match self.find_region(vm_addr).map(|(_index, region)| region) {
             Some(region)
                 if region.host_buffer().is_mutable() || access_type != AccessType::Store =>
@@ -664,7 +705,7 @@ impl MemoryMapping {
             vm.with_vm(|vm| {
                 let len = mem::size_of::<T>() as u64;
                 debug_assert!(len <= mem::size_of::<u64>() as u64);
-                debug_assert!(vm.memory().initialized);
+                debug_assert!(vm.memory().header.initialized);
                 vm.program_result = match invoke_access_violation_handler_then_map(
                     vm.context(),
                     AccessType::Load,
@@ -694,7 +735,7 @@ impl MemoryMapping {
             vm.with_vm(|vm| {
                 let len = mem::size_of::<T>() as u64;
                 debug_assert!(len <= mem::size_of::<u64>() as u64);
-                debug_assert!(vm.memory().initialized);
+                debug_assert!(vm.memory().header.initialized);
                 vm.program_result = match invoke_access_violation_handler_then_map(
                     vm.context(),
                     AccessType::Store,
@@ -715,12 +756,13 @@ impl MemoryMapping {
     #[allow(clippy::arithmetic_side_effects)]
     #[inline(always)]
     pub fn find_region(&self, vm_addr: u64) -> Option<(usize, &MemoryRegion)> {
-        debug_assert!(self.initialized);
+        let header = &self.header;
+        debug_assert!(header.initialized);
         // SAFETY:
         // &mut references to the mapping cache are only created internally from methods that do not
         // invoke each other. MemoryMapping is !Sync, so the cache reference below is guaranteed to
         // be unique.
-        let cache = unsafe { &mut *self.cache.get() };
+        let cache = unsafe { &mut *header.cache.get() };
         if let Some(index) = cache.find(vm_addr) {
             // SAFETY:
             // Cached index, we validated it before caching it. See the corresponding safety section
@@ -728,12 +770,12 @@ impl MemoryMapping {
             Some((index, unsafe { self.regions.get_unchecked(index) }))
         } else {
             let mut index = 1;
-            while index <= self.region_addresses.len() {
+            while index <= header.region_addresses.len() {
                 // SAFETY:
                 // we start the search at index=1 and in the loop condition check
                 // for index <= len, so bound checks can be avoided
                 index = (index << 1)
-                    + unsafe { *self.region_addresses.get_unchecked(index - 1) <= vm_addr }
+                    + unsafe { *header.region_addresses.get_unchecked(index - 1) <= vm_addr }
                         as usize;
             }
             index >>= index.trailing_zeros() + 1;
@@ -743,7 +785,7 @@ impl MemoryMapping {
             // SAFETY:
             // we check for index==0 above, and by construction if we get here index
             // must be contained in region
-            index = unsafe { *self.region_index_lookup.get_unchecked(index - 1) };
+            index = unsafe { *header.region_index_lookup.get_unchecked(index - 1) };
             let region = unsafe { self.regions.get_unchecked(index) };
             cache.insert(region.vm_addr_range(), index);
             Some((index, region))
@@ -775,7 +817,7 @@ impl MemoryMapping {
     /// [`MemoryRegion`] unmodified, or set to another [`MemoryRegion`] satisfying the requirements
     /// above.
     pub unsafe fn get_regions_mut(&mut self) -> &mut [MemoryRegion] {
-        self.initialized = false;
+        self.header.initialized = false;
         &mut self.regions
     }
 
@@ -790,7 +832,7 @@ impl MemoryMapping {
         index: usize,
         region: MemoryRegion,
     ) -> Result<(), EbpfError> {
-        debug_assert!(self.initialized);
+        debug_assert!(self.header.initialized);
         let regions = self.get_regions();
         let next_region_start = regions
             .get(index.saturating_add(1))
@@ -802,7 +844,7 @@ impl MemoryMapping {
             return Err(EbpfError::InvalidMemoryRegion(index));
         }
         self.regions[index] = region;
-        self.cache.get_mut().flush();
+        self.header.cache.get_mut().flush();
         Ok(())
     }
 
@@ -810,8 +852,8 @@ impl MemoryMapping {
     ///
     /// The regions must not overlap.
     pub fn initialize(&mut self) -> Result<(), EbpfError> {
-        self.initialized = false;
-        self.cache.get_mut().flush();
+        self.header.initialized = false;
+        self.header.cache.get_mut().flush();
         let regions = &mut self.regions;
         regions.sort();
         for index in 1..regions.len() {
@@ -820,19 +862,19 @@ impl MemoryMapping {
             }
         }
         self.construct_eytzinger_order(0, 0);
-        self.initialized = true;
+        self.header.initialized = true;
         Ok(())
     }
 
     /// Fills `region_addresses` and `region_index_lookup`.
     fn construct_eytzinger_order(&mut self, mut in_index: usize, out_index: usize) -> usize {
-        if out_index >= self.region_addresses.len() {
+        if out_index >= self.header.region_addresses.len() {
             return in_index;
         }
         in_index =
             self.construct_eytzinger_order(in_index, out_index.saturating_mul(2).saturating_add(1));
-        self.region_addresses[out_index] = self.regions[in_index].vm_addr;
-        self.region_index_lookup[out_index] = in_index;
+        self.header.region_addresses[out_index] = self.regions[in_index].vm_addr;
+        self.header.region_index_lookup[out_index] = in_index;
         self.construct_eytzinger_order(
             in_index.saturating_add(1),
             out_index.saturating_mul(2).saturating_add(2),
@@ -850,10 +892,10 @@ impl MemoryMapping {
     ) -> EbpfError {
         let stack_frame = (vm_addr as i64)
             .saturating_sub(ebpf::MM_STACK_START as i64)
-            .checked_div(self.stack_frame_size)
+            .checked_div(self.header.stack_frame_size)
             .unwrap_or(0);
-        if !self.sbpf_version.manual_stack_frame_bump()
-            && (-1..self.max_call_depth.saturating_add(1)).contains(&stack_frame)
+        if !self.header.sbpf_version.manual_stack_frame_bump()
+            && (-1..self.header.max_call_depth.saturating_add(1)).contains(&stack_frame)
         {
             EbpfError::StackAccessViolation(access_type, vm_addr, len, stack_frame)
         } else {
