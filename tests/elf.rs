@@ -10,7 +10,7 @@ use solana_sbpf::{
         Elf64, ElfParserError, DEBUG_SYMBOL_NAME_LENGTH_MAXIMUM, SECTION_NAME_LENGTH_MAXIMUM,
     },
     memory_region::{AccessType, MemoryMapping, MemoryRegion},
-    program::{BuiltinFunctionDefinition, BuiltinProgram, SBPFVersion},
+    program::{BuiltinFunctionDefinition, BuiltinProgram, FunctionRegistry, SBPFVersion},
     test_syscalls,
     test_utils::TestContextObject,
     vm::Config,
@@ -258,6 +258,47 @@ fn test_entrypoint() {
     let elf = ElfExecutable::load(&elf_bytes, loader).expect("validation failed");
     let executable: &Executable<TestContextObject> = &elf;
     assert_eq!(4, executable.get_entrypoint_instruction_offset());
+}
+
+#[test]
+fn test_from_text_bytes_entrypoint() {
+    let program = [
+        [0xb7, 0x00, 0, 0, 1, 0, 0, 0], // mov64 r0, 1
+        [0x95, 0, 0, 0, 0, 0, 0, 0],    // exit
+    ]
+    .concat();
+    let load = |text: &[u8], sbpf_version, entry_pc: Option<usize>| {
+        let mut function_registry = FunctionRegistry::default();
+        if let Some(entry_pc) = entry_pc {
+            function_registry
+                .register_function(
+                    ebpf::hash_symbol_name(b"entrypoint"),
+                    *b"entrypoint",
+                    entry_pc,
+                )
+                .unwrap();
+        }
+        ElfExecutable::new_from_text_bytes(text, loader(), sbpf_version, function_registry)
+            .map(|executable| executable.get_entrypoint_instruction_offset())
+    };
+    for &sbpf_version in SBPFVersion::ALL {
+        for (text, entry_pc, expected) in [
+            (&program[..], None, Ok(0)),
+            (&program[..], Some(0), Ok(0)),
+            (&program[..], Some(1), Ok(1)),
+            (&program[..], Some(2), Err(ElfError::EntrypointOutOfBounds)),
+            (
+                &program[..],
+                Some(usize::MAX),
+                Err(ElfError::EntrypointOutOfBounds),
+            ),
+            // The verifier rejects an empty program.
+            (&[][..], None, Ok(0)),
+            (&[][..], Some(1), Err(ElfError::EntrypointOutOfBounds)),
+        ] {
+            assert_eq!(load(text, sbpf_version, entry_pc), expected);
+        }
+    }
 }
 
 #[test]
