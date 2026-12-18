@@ -655,7 +655,7 @@ pub(in crate::codegen) fn aux_template<G: Generator + ?Sized>(out: &mut G, templ
 /// Generate an island, returning the offsets to its entries from its start.
 pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEntries {
     let start = out.offset();
-    let [end, exceeded] = [(); 2].map(|()| out.new_dynamic_label());
+    let [end, validate_meter, exceeded] = [(); 3].map(|()| out.new_dynamic_label());
     x64asm!(out; jmp BYTE =>end);
 
     let invalid_call_target = out.offset();
@@ -664,11 +664,26 @@ pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEn
     invoke_support(out, SupportingCode::get().trace);
 
     let sig_invalid_insn = out.offset();
-    // If the budget was already exceeded at this point, that takes precedence.
     x64asm!(out
+        ; mov al, SIG_INVALID_INSN
+        ; jmp BYTE =>validate_meter
+    );
+
+    // `RINSN` is the address of the instruction, which is before the text.
+    let sig_execution_overrun = out.offset();
+    x64asm!(out
+        ; lea RTEMP, [ BYTE 8i8 + RINSN ]
+        ; mov al, SIG_EXECUTION_OVERRUN
+    );
+
+    // Terminates like `terminate` does with the code in `al`. If the budget was already exceeded
+    // at this point, that takes precedence.
+    x64asm!(out
+        ; =>validate_meter
         ; cmp RTEMP, RMETER
         ; ja BYTE =>exceeded
-        ;; terminate(out, SIG_INVALID_INSN)
+        ; sub RMETER, RTEMP
+        ; jmp QWORD [BYTE frame_disp!(exit) + rbp]
         ; =>exceeded
     );
 
@@ -679,6 +694,7 @@ pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEn
     let mut entries = [0; IslandEntry::COUNT];
     entries[IslandEntry::InvalidCallTarget as usize] = invalid_call_target.wrapping_sub(start);
     entries[IslandEntry::SigInvalidInsn as usize] = sig_invalid_insn.wrapping_sub(start);
+    entries[IslandEntry::SigExecutionOverrun as usize] = sig_execution_overrun.wrapping_sub(start);
     entries[IslandEntry::SigMeterExceeded as usize] = sig_meter_exceeded.wrapping_sub(start);
     entries
 }
@@ -698,7 +714,13 @@ pub(in crate::codegen) fn interpreter_taken_branch<G: Generator + ?Sized>(
     next_insn_in_temp: bool,
 ) {
     adjust_meter_for_taken_branch(out, next_insn_in_temp);
-    x64asm!(out; lea RINSN, [ RINSN + RTEMP*8 ]);
+    // A branch is the only way to reach an address before the text, and `interpreter_dispatch`
+    // only checks the upper bound.
+    x64asm!(out
+        ; lea RINSN, [ RINSN + RTEMP*8 ]
+        ; cmp RINSN, [BYTE frame_disp!(text_section) + rbp]
+        ; jb ->sig_execution_overrun
+    );
 }
 
 /// Move the limit in `RMETER` by the offset of the branch being taken.

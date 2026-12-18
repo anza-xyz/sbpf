@@ -167,17 +167,21 @@ pub(super) enum IslandEntry {
     InvalidCallTarget,
     /// Terminate for an invalid instruction.
     SigInvalidInsn,
+    /// Terminate for an execution overrun at the instruction that `RINSN` points to. Only the
+    /// interpreter refers to it, for a jump to before the text.
+    SigExecutionOverrun,
     /// Terminate as the instruction meter is exceeded.
     SigMeterExceeded,
 }
 
 impl IslandEntry {
-    pub(super) const COUNT: usize = 3;
+    pub(super) const COUNT: usize = 4;
 
     /// The entry that the global label `name` refers to.
     pub(super) fn of_global(name: &str) -> Option<Self> {
         match name {
             "sig_invalid_insn" => Some(Self::SigInvalidInsn),
+            "sig_execution_overrun" => Some(Self::SigExecutionOverrun),
             "sig_meter_exceeded" => Some(Self::SigMeterExceeded),
             _ => None,
         }
