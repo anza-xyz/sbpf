@@ -4872,6 +4872,35 @@ fn test_access_violation_handler() {
 }
 
 #[test]
+fn test_input_regions_sharing_a_slot() {
+    use solana_sbpf::test_utils::run_program;
+
+    let input = [0xAAu8; 8];
+    let second = 0x8877665544332211u64.to_le_bytes();
+    for version in [SBPFVersion::V0, SBPFVersion::V3] {
+        let config = Config {
+            enabled_sbpf_versions: version..=version,
+            ..Config::default()
+        };
+        test_interpreter_and_jit_asm!(
+            "
+            ldxdw r0, [r1+8]
+            ldxb r2, [r1+7]
+            add64 r0, r2
+            exit",
+            config,
+            &raw const input[..],
+            TestContextObject::new(4),
+            ProgramResult::Ok(0x88776655443322BB),
+            run => |executable, context_object, input_region, mode| {
+                let second = MemoryRegion::new(&raw const second[..], ebpf::MM_INPUT_START + 8);
+                run_program(executable, context_object, vec![input_region, second], mode)
+            }
+        );
+    }
+}
+
+#[test]
 fn test_err_callx_oob_and_call_depth_exceeded() {
     for &sbpf_version in SBPFVersion::ALL {
         let config = Config {
