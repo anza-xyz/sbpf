@@ -183,7 +183,7 @@ declare_builtin_function!(
     ) -> Result<u64, Box<dyn std::error::Error>> {
         println!(
             "dump_64: {:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:?}",
-            arg1, arg2, arg3, arg4, arg5, &raw const context_object.memory_mapping
+            arg1, arg2, arg3, arg4, arg5, &raw const *context_object.memory_mapping
         );
         Ok(0)
     }

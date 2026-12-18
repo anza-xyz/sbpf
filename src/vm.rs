@@ -17,7 +17,7 @@ use crate::{
     elf::Executable,
     error::{EbpfError, ProgramResult},
     interpreter::Interpreter,
-    memory_region::{AccessType, MemoryMapping, MemoryRegion},
+    memory_region::{AccessType, MappingHeader, MemoryMapping, MemoryRegion},
     program::{BuiltinFunction, BuiltinProgram, FunctionRegistry, SBPFVersion},
     static_analysis::{Analysis, DummyContextObject, RegisterTraceEntry},
 };
@@ -386,7 +386,7 @@ pub struct EbpfVm<'a, C: ContextObject> {
     ///
     /// This is null outside of JIT guest code execution. Rust code should use [`EbpfVm::memory`]
     /// instead.
-    pub(crate) memory_mapping: *mut MemoryMapping,
+    pub(crate) memory_mapping: *mut MappingHeader,
     /// Loader built-in program
     pub loader: Arc<BuiltinProgram<C>>,
     /// Collector for the instruction trace
@@ -512,7 +512,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                                     return (0, ProgramResult::Err(error));
                                 }
                             }
-                            self.memory_mapping = self.context().active_mapping();
+                            self.memory_mapping = ptr::from_mut(self.context().active_mapping()).cast();
                             let registers = self.registers;
                             compiled_program.invoke(executable.get_config(), self, registers);
                             break 'execute;
@@ -634,7 +634,10 @@ impl<C: ContextObject> EncryptedHostAddressToEbpfVm<C> {
         vm.previous_instruction_meter = remaining;
         debug_assert!(
             vm.memory_mapping.is_null()
-                || ptr::eq(vm.memory_mapping, vm.context().active_mapping()),
+                || ptr::eq(
+                    vm.memory_mapping,
+                    ptr::from_mut(vm.context().active_mapping()).cast()
+                ),
             "the active memory mapping must not change during JIT execution"
         );
         result
@@ -664,7 +667,7 @@ mod tests {
 
     #[test]
     fn test_runtime_environment_slots() {
-        struct DummyContextObject(MemoryMapping);
+        struct DummyContextObject(Box<MemoryMapping>);
         impl ContextObject for DummyContextObject {
             fn consume(&mut self, _: u64) {
                 todo!()

@@ -48,6 +48,13 @@ pub const MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT: usize = 24;
 /// The maximum machine code length of the randomized padding
 pub const MAX_START_PADDING_LENGTH: usize = 256;
 
+/// The offset of [`MemoryMapping::regions`] from `*const MappingHeader`.
+const REGIONS_OFFSET: i32 = crate::memory_region::MappingHeader::LAYOUT.size() as i32;
+
+/// The offset of [`crate::memory_region::MappingHeader::regions_len`].
+const REGIONS_LEN_OFFSET: i32 =
+    mem::offset_of!(crate::memory_region::MappingHeader, regions_len) as i32;
+
 impl<C: ContextObject> Executable<C> {
     /// JIT compile the executable
     ///
@@ -1612,8 +1619,9 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     _ => unreachable!()
                 };
                 self.emit_rust_call(Value::Constant64(load, false), &[
-                    Argument { index: 1, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
+                    Argument { index: 2, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
                     Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
+                    Argument { index: 1, value: Value::RegisterIndirect(ARGUMENT_REGISTERS[0], REGIONS_LEN_OFFSET, false) }, // The length of &mut MemoryMapping, after its pointer
                 ], &[REGISTER_MAP[0], REGISTER_SCRATCH]);
                 self.emit_ins(X86Instruction::test(OperandSize::S8, REGISTER_MAP[0], REGISTER_MAP[0], None));
                 self.emit_ins(X86Instruction::pop(REGISTER_MAP[0])); // Leaves the flags alone
@@ -1641,9 +1649,10 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     _ => unreachable!()
                 };
                 self.emit_rust_call(Value::Constant64(store, false), &[
-                    Argument { index: 2, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
-                    Argument { index: 1, value: Value::RegisterIndirect(RSP, 96, false) },
+                    Argument { index: 3, value: Value::Register(REGISTER_SCRATCH) }, // Specify first as the src register could be overwritten by other arguments
+                    Argument { index: 2, value: Value::RegisterIndirect(RSP, 96, false) },
                     Argument { index: 0, value: Value::RegisterIndirect(REGISTER_PTR_TO_VM, self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping), false) },
+                    Argument { index: 1, value: Value::RegisterIndirect(ARGUMENT_REGISTERS[0], REGIONS_LEN_OFFSET, false) }, // The length of &mut MemoryMapping, after its pointer
                 ], &[REGISTER_MAP[0]]);
                 self.emit_ins(X86Instruction::test(OperandSize::S8, REGISTER_MAP[0], REGISTER_MAP[0], None));
                 self.emit_ins(X86Instruction::pop(REGISTER_MAP[0])); // Leaves the flags alone
@@ -1696,23 +1705,22 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             };
             // Derive MemoryRegion pointer from upper 32 bit of access vm address
             self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_PTR_TO_VM, REGISTER_MAP[0], X86IndirectAccess::Offset(self.slot_in_vm(RuntimeEnvironmentSlot::MemoryMapping)))); // R0 = &MemoryMapping
-            self.emit_ins(X86Instruction::load(OperandSize::S64, REGISTER_MAP[0], REGISTER_MAP[0], X86IndirectAccess::Offset(MemoryMapping::REGIONS_OFFSET as i32))); // R0 = &MemoryMapping.regions[0]
             self.emit_ins(X86Instruction::load(OperandSize::S32, RSP, REGISTER_SCRATCH, X86IndirectAccess::OffsetIndexShift(12, RSP, 0))); // index = *(RSP+4) (upper 32 bits of vm address)
             self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S32, REGISTER_SCRATCH, self.executable.get_sbpf_version().aligned_memory_regions() as i64, None)); // index >= aligned_memory_regions
             self.emit_ins(X86Instruction::conditional_jump_immediate(0x83, self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 6)));
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S32, 0x6b, REGISTER_SCRATCH as u8, REGISTER_SCRATCH, std::mem::size_of::<MemoryRegion>() as i64, None)); // index *= std::mem::size_of::<MemoryRegion>()
-            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, REGISTER_SCRATCH, REGISTER_MAP[0], None)); // R0 = &MemoryMapping.regions[index]
+            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x01, REGISTER_SCRATCH, REGISTER_MAP[0], None)); // R0 = &MemoryMapping.regions[index] - REGIONS_OFFSET
             if *anchor_base != 0 { // AccessType::Store
-                self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S8, REGISTER_MAP[0], 0, Some(X86IndirectAccess::Offset(MemoryRegionField::WritableFlag as i32)))); // MemoryMapping.regions[index].writable_flag == 0
+                self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S8, REGISTER_MAP[0], 0, Some(X86IndirectAccess::Offset(REGIONS_OFFSET + MemoryRegionField::WritableFlag as i32)))); // MemoryMapping.regions[index].writable_flag == 0
                 self.emit_ins(X86Instruction::conditional_jump_immediate(0x84, self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 6)));
             }
             // Inlined MemoryRegion::vm_to_host()
             self.emit_ins(X86Instruction::load(OperandSize::S64, RSP, REGISTER_SCRATCH, X86IndirectAccess::OffsetIndexShift(8, RSP, 0))); // R0 = *(RSP)
-            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_MAP[0], Some(X86IndirectAccess::Offset(MemoryRegionField::VmAddress as i32)))); // REGISTER_SCRATCH -= MemoryMapping.regions[index].vm_addr
+            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x2b, REGISTER_SCRATCH, REGISTER_MAP[0], Some(X86IndirectAccess::Offset(REGIONS_OFFSET + MemoryRegionField::VmAddress as i32)))); // REGISTER_SCRATCH -= MemoryMapping.regions[index].vm_addr
             self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 0, REGISTER_SCRATCH, *len as i64, None)); // REGISTER_SCRATCH += access_len
-            self.emit_ins(X86Instruction::cmp(OperandSize::S64, REGISTER_SCRATCH, REGISTER_MAP[0], Some(X86IndirectAccess::Offset(MemoryRegionField::Length as i32)))); // REGISTER_SCRATCH > MemoryMapping.regions[index].len
+            self.emit_ins(X86Instruction::cmp(OperandSize::S64, REGISTER_SCRATCH, REGISTER_MAP[0], Some(X86IndirectAccess::Offset(REGIONS_OFFSET + MemoryRegionField::Length as i32)))); // REGISTER_SCRATCH > MemoryMapping.regions[index].len
             self.emit_ins(X86Instruction::conditional_jump_immediate(0x82, self.relative_to_anchor(ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK, 6)));
-            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_MAP[0], Some(X86IndirectAccess::Offset(MemoryRegionField::HostAddress as i32)))); // REGISTER_SCRATCH += MemoryMapping.regions[index].host_addr
+            self.emit_ins(X86Instruction::alu(OperandSize::S64, 0x03, REGISTER_SCRATCH, REGISTER_MAP[0], Some(X86IndirectAccess::Offset(REGIONS_OFFSET + MemoryRegionField::HostAddress as i32)))); // REGISTER_SCRATCH += MemoryMapping.regions[index].host_addr
             // Load/store value from/to translated host address
             if *anchor_base == 0 { // AccessType::Load
                 self.emit_ins(X86Instruction::load(operand_size, REGISTER_SCRATCH, REGISTER_SCRATCH, X86IndirectAccess::Offset(-*len)));
