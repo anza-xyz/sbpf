@@ -12,10 +12,13 @@ use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::{Arc, LazyLock, Mutex};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 extern crate libc;
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 use libc::c_void;
+
+#[cfg(target_family = "wasm")]
+use core::ffi::c_void;
 
 #[cfg(target_os = "windows")]
 use {
@@ -322,7 +325,10 @@ impl Mapping {
     ///
     /// Panics if no such pages could be mapped.
     #[cfg_attr(
-        not(any(target_arch = "x86_64", all(test, not(target_os = "macos")))),
+        not(any(
+            target_arch = "x86_64",
+            all(test, not(any(target_os = "macos", target_family = "wasm")))
+        )),
         expect(dead_code)
     )]
     pub(crate) fn sub2g(len: usize) -> Self {
@@ -476,7 +482,7 @@ impl std::ops::DerefMut for Mapping<ReadWrite> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_family = "wasm")))]
 macro_rules! libc_error_guard {
     (succeeded?, mmap, $addr:expr, $($arg:expr),*) => {{
         *$addr = libc::mmap(*$addr, $($arg),*);
@@ -532,8 +538,32 @@ macro_rules! winapi_error_guard {
     }};
 }
 
+/// The size of a WebAssembly page, used as the page size on WebAssembly targets.
+///
+/// WebAssembly has no virtual memory API, so [`allocate_pages`] takes the pages from the global
+/// allocator with this alignment instead of mapping them.
+#[cfg(target_family = "wasm")]
+const WASM_PAGE_SIZE: usize = 64 * 1024;
+
+/// The layout of the allocation of `size_in_bytes` that backs pages on WebAssembly targets.
+///
+/// # Panics
+///
+/// Panics if `size_in_bytes` is zero (which `mmap` rejects as well) or too large.
+#[cfg(target_family = "wasm")]
+fn wasm_pages_layout(size_in_bytes: usize) -> std::alloc::Layout {
+    match std::alloc::Layout::from_size_align(size_in_bytes, WASM_PAGE_SIZE) {
+        Ok(layout) if layout.size() != 0 => layout,
+        _ => panic!("cannot allocate {} bytes of pages", size_in_bytes),
+    }
+}
+
 pub(crate) fn get_system_page_size() -> usize {
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_family = "wasm")]
+    {
+        WASM_PAGE_SIZE
+    }
+    #[cfg(not(any(target_os = "windows", target_family = "wasm")))]
     unsafe {
         libc::sysconf(libc::_SC_PAGESIZE) as usize
     }
@@ -557,7 +587,8 @@ pub(crate) fn round_to_page_size(value: usize, page_size: usize) -> usize {
 /// Map `size_in_bytes` of zeroed, read-write pages.
 ///
 /// The mapping is placed at `hint` if it is non-null and the range is free. Otherwise it is placed
-/// wherever the system prefers, or on Windows, null is returned instead.
+/// wherever the system prefers, or on Windows, null is returned instead. On WebAssembly, null is
+/// returned for any non-null `hint`.
 ///
 /// # Panics
 ///
@@ -577,6 +608,20 @@ fn allocate_pages(size_in_bytes: usize, hint: *mut c_void) -> *mut u8 {
                     MEM_RESERVE | MEM_COMMIT,
                     PAGE_READWRITE,
                 );
+            }
+            target_family = "wasm" => if raw.is_null() {
+                // WebAssembly has no virtual memory API: take zeroed, page-aligned memory from
+                // the global allocator.
+                let layout = wasm_pages_layout(size_in_bytes);
+                // SAFETY: `wasm_pages_layout` never returns a zero-sized layout.
+                raw = std::alloc::alloc_zeroed(layout).cast();
+                if raw.is_null() {
+                    std::alloc::handle_alloc_error(layout);
+                }
+            } else {
+                // The global allocator cannot place memory at `hint`. Like on Windows, fail
+                // rather than relocate.
+                raw = std::ptr::null_mut();
             }
             target_os = "linux" => {
                 // SAFETY: mmap has no soundness invariants for the flags used here.
@@ -620,7 +665,10 @@ fn allocate_pages(size_in_bytes: usize, hint: *mut c_void) -> *mut u8 {
 ///
 /// Panics if the underlying `munmap` / `VirtualFree` call fails.
 unsafe fn free_pages(raw: *mut u8, size_in_bytes: usize) {
-    #[cfg(not(target_os = "windows"))]
+    // `allocate_pages` allocated `raw` with this layout.
+    #[cfg(target_family = "wasm")]
+    std::alloc::dealloc(raw, wasm_pages_layout(size_in_bytes));
+    #[cfg(not(any(target_os = "windows", target_family = "wasm")))]
     libc_error_guard!(munmap, raw.cast::<c_void>(), size_in_bytes);
     // MEM_RELEASE frees the whole reservation `raw` starts and requires a size of zero.
     #[cfg(target_os = "windows")]
@@ -649,7 +697,11 @@ pub(crate) enum PagePermissions {
 ///
 /// Panics if the underlying `mprotect` / `VirtualProtect` call fails.
 unsafe fn protect_pages(raw: *mut u8, size_in_bytes: usize, permissions: PagePermissions) {
-    #[cfg(not(target_os = "windows"))]
+    // WebAssembly has no page protection. Nothing is executed from these pages on WebAssembly,
+    // and `Mapping<A>` still only hands out the accesses that `A` allows.
+    #[cfg(target_family = "wasm")]
+    let _ = (raw, size_in_bytes, permissions);
+    #[cfg(not(any(target_os = "windows", target_family = "wasm")))]
     {
         let prot = match permissions {
             PagePermissions::Read => libc::PROT_READ,
@@ -825,8 +877,8 @@ mod tests {
     }
 
     // macOS reserves the first 4 GiB of the address space of 64-bit processes (`__PAGEZERO`), so
-    // there is nothing to map below 2 GiB.
-    #[cfg(not(target_os = "macos"))]
+    // there is nothing to map below 2 GiB. WebAssembly cannot place memory at a given address.
+    #[cfg(not(any(target_os = "macos", target_family = "wasm")))]
     #[test]
     fn low_mapping() {
         let len = 2 * get_system_page_size();
