@@ -402,8 +402,14 @@ fn test_owned_ro_region_no_initial_gap() {
     ];
     let ro_section = ElfExecutable::parse_ro_sections(&config, sections, &elf_bytes).unwrap();
     let ro_region = MemoryRegion::new(&raw const ro_section[..], ebpf::MM_REGION_SIZE);
-    let memory_mapping =
-        unsafe { MemoryMapping::from_regions(vec![ro_region], &config, SBPFVersion::V0) }.unwrap();
+    let memory_mapping = unsafe {
+        MemoryMapping::from_regions(
+            vec![MemoryRegion::new_empty(0), ro_region],
+            &config,
+            SBPFVersion::V0,
+        )
+    }
+    .unwrap();
 
     // [0..s3.sh_addr + s3.sh_size] is the valid ro memory area
     assert_eq!(
@@ -446,8 +452,14 @@ fn test_owned_ro_region_initial_gap_mappable() {
     ];
     let ro_section = ElfExecutable::parse_ro_sections(&config, sections, &elf_bytes).unwrap();
     let ro_region = MemoryRegion::new(&raw const ro_section[..], ebpf::MM_REGION_SIZE);
-    let memory_mapping =
-        unsafe { MemoryMapping::from_regions(vec![ro_region], &config, SBPFVersion::V0).unwrap() };
+    let memory_mapping = unsafe {
+        MemoryMapping::from_regions(
+            vec![MemoryRegion::new_empty(0), ro_region],
+            &config,
+            SBPFVersion::V0,
+        )
+        .unwrap()
+    };
 
     // [s1.sh_addr..s3.sh_addr + s3.sh_size] is where the readonly data is.
     // But for backwards compatibility [0..s1.sh_addr] is mappable too (and zeroed).

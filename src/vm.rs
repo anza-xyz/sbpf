@@ -135,11 +135,9 @@ pub struct Config {
     #[cfg(feature = "jit")]
     /// Enable disinfection of immediate values and offsets provided by the user in JIT
     pub sanitize_user_provided_values: bool,
-    /// Use aligned memory mapping
-    pub aligned_memory_mapping: bool,
     /// Allowed [SBPFVersion]s
     pub enabled_sbpf_versions: std::ops::RangeInclusive<SBPFVersion>,
-    /// Size of a region when using AlignedMemoryMapping
+    /// Size of the slots of the aligned regions of a [`MemoryMapping`], a power of two
     pub aligned_region_size: usize,
 }
 
@@ -162,7 +160,6 @@ impl Default for Config {
             noop_instruction_rate: 256,
             #[cfg(feature = "jit")]
             sanitize_user_provided_values: true,
-            aligned_memory_mapping: false,
             enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V4,
             aligned_region_size: ebpf::MM_REGION_SIZE as usize,
         }
@@ -496,9 +493,15 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                     cfg_select! {
                         all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64") => {
                             // JIT implements a fast path for memory accesses and it currently
-                            // requires the first regions to be aligned.
+                            // requires the first regions to be aligned to 32-bit slots.
+                            let mapping = self.context().active_mapping();
+                            assert_eq!(
+                                mapping.header.virtual_address_bits as usize,
+                                ebpf::VIRTUAL_ADDRESS_BITS,
+                                "the JIT requires aligned regions of `ebpf::MM_REGION_SIZE`"
+                            );
                             let aligned_len = executable.get_sbpf_version().aligned_memory_regions();
-                            let regions = self.context().active_mapping().get_regions();
+                            let regions = mapping.get_regions();
                             let Some(aligned_regions) = regions.get(..aligned_len) else {
                                 let error = EbpfError::InvalidMemoryRegion(regions.len());
                                 return (0, ProgramResult::Err(error));
