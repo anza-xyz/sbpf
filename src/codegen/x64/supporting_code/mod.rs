@@ -54,7 +54,7 @@ static SUPPORTING_CODE: LazyLock<SupportingCode> = LazyLock::new(SupportingCode:
 
 impl SupportingCode {
     /// How much memory we need for the supports. Increase as needed.
-    const LEN: usize = 256 * 1024;
+    const LEN: usize = 512 * 1024;
 
     pub(in crate::codegen) fn get() -> &'static SupportingCode {
         &SUPPORTING_CODE
@@ -188,16 +188,14 @@ fn register_slot(reg: Reg) -> i32 {
     i32::try_from(host::register_slot(reg)).unwrap()
 }
 
-/// Push the registers that a `sysv64` host function call would clobber.
+/// Push the BPF registers that a `sysv64` host function call would clobber.
+///
+/// `RTEMP` and `RMETER` must have been pushed already, see [`memory::translate`].
 ///
 /// This does not save `RINSN` as `invoke_support` will spill and restore itself.
 ///
 /// Will leave the stack aligned for the call. Does not touch the registers or the flags.
 fn push_for_sysv64_call(out: &mut Asm) {
-    x64asm!(out
-        ; push RTEMP
-        ; push RMETER
-    );
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
             x64asm!(out; push Rq(reg));
@@ -207,7 +205,8 @@ fn push_for_sysv64_call(out: &mut Asm) {
     const { assert!(BPF_SYSV64_CLOBBERED.count_ones().is_multiple_of(2)) };
 }
 
-/// Undo [`push_for_sysv64_call`]. Does not touch the flags.
+/// Undo [`push_for_sysv64_call`] and the pushes of `RTEMP` and `RMETER` before it. Does not touch
+/// the flags.
 fn pop_after_sysv64_call(out: &mut Asm) {
     for &reg in Reg::ALL.iter().rev() {
         if is_clobbered_by_sysv64(reg) {
@@ -241,7 +240,8 @@ fn reload_pushed_for_sysv64_call(out: &mut Asm, to: u8, reg: Reg) {
     x64asm!(out; mov Rq(to), [BYTE slot + rsp]);
 }
 
-/// Like [`push_for_sysv64_call`], but spill the BPF registers into [`EbpfVm::registers`].
+/// Push `RTEMP` and `RMETER`, and spill the BPF registers that a `sysv64` host function call would
+/// clobber into [`EbpfVm::registers`].
 ///
 /// Leaves the `EbpfVm` in `rax`.
 fn spill_for_sysv64_call(out: &mut Asm) {

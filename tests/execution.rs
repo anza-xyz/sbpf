@@ -21,7 +21,7 @@ use solana_sbpf::{
     assert_error, create_vm, declare_builtin_function, ebpf,
     elf::Executable,
     error::{EbpfError, ProgramResult},
-    memory_region::{AccessType, MemoryRegion},
+    memory_region::{AccessType, MemoryMapping, MemoryRegion},
     program::{BuiltinFunctionDefinition, BuiltinProgram, FunctionRegistry, SBPFVersion},
     static_analysis::Analysis,
     test_interpreter_and_jit, test_interpreter_and_jit_asm, test_interpreter_and_jit_elf,
@@ -31,7 +31,7 @@ use solana_sbpf::{
         TCP_SACK_MATCH, TCP_SACK_NOMATCH,
     },
     verifier::RequisiteVerifier,
-    vm::{Config, ContextObject},
+    vm::{CallFrame, Config, ContextObject, EbpfVm, ExecutionMode},
 };
 use std::{fs::File, io::Read, sync::Arc};
 
@@ -4867,6 +4867,223 @@ fn test_access_violation_handler() {
                     },
                 );
             }
+        }
+    }
+}
+
+/// Executes `executable` with `registers` as r1 and r2 and just the `regions` mapped, given as
+/// their address, length and whether they are writable.
+///
+/// Returns the result, the instruction count, the final pc and the contents of the regions.
+fn run_in_regions(
+    executable: &Executable<TestContextObject>,
+    regions: &[(u64, usize, bool)],
+    registers: [u64; 2],
+    budget: u64,
+    mut mode: ExecutionMode,
+) -> (ProgramResult, u64, u64, Vec<Vec<u8>>) {
+    let mut memory: Vec<Vec<u8>> = regions
+        .iter()
+        .enumerate()
+        .map(|(i, (_, len, _))| (0..*len).map(|j| (i * 64 + j + 1) as u8).collect())
+        .collect();
+    let mapped = regions
+        .iter()
+        .zip(memory.iter_mut())
+        .map(|((vm_addr, _, writable), memory)| match writable {
+            true => MemoryRegion::new(&raw mut memory[..], *vm_addr),
+            false => MemoryRegion::new(&raw const memory[..], *vm_addr),
+        })
+        .collect();
+    let (config, version) = (executable.get_config(), executable.get_sbpf_version());
+    let mut context_object = TestContextObject::new(budget);
+    // SAFETY: `memory` outlives the mapping's use.
+    context_object.memory_mapping =
+        unsafe { MemoryMapping::from_regions(mapped, config, version) }.unwrap();
+    let loader = executable.get_loader().clone();
+    let mut vm = EbpfVm::new(loader, version, &mut context_object, config.stack_size());
+    vm.registers[1..=2].copy_from_slice(&registers);
+    let mut call_frames = vec![CallFrame::default(); config.max_call_depth];
+    let (count, result) = vm.execute_program(executable, &mut mode, &mut call_frames);
+    let pc = vm.registers[11];
+    (result, count, pc, memory)
+}
+
+#[test]
+fn test_memory_access_region_layouts() {
+    const SLOT: u64 = ebpf::MM_REGION_SIZE;
+    // `test_interpreter_and_jit` does not do for these, as the JIT rejects all but the first.
+    let layouts: &[&[(u64, usize, bool)]] = &[
+        // Each region at the start of its slot, some empty or read-only.
+        &[
+            (0, 16, false),
+            (SLOT, 0, true),
+            (2 * SLOT, 7, true),
+            (3 * SLOT, 1, true),
+            (4 * SLOT, 24, true),
+        ],
+        // Gaps within and between the slots, and more than one region in a slot.
+        &[
+            (8, 16, true),
+            (4 * SLOT, 8, true),
+            (4 * SLOT + 8, 8, false),
+            (4 * SLOT + 24, 8, true),
+        ],
+        // Regions reaching over the end of their slot.
+        &[(SLOT - 8, 16, true), (2 * SLOT - 4, 24, true)],
+        // The address of an access is below the region at the index of its slot, and the region
+        // is longer than the distance to it modulo 2^64.
+        &[(u64::MAX - 15, 64, true)],
+        &[(SLOT, 16, true), (1 << 63, 16, true)],
+        &[],
+    ];
+    for &version in SBPFVersion::ALL {
+        for (ldx, st, stx, len) in STACK_ACCESS_SIZES {
+            for (instruction, is_store) in [
+                (format!("{ldx} r0, [r1-8]"), false),
+                (format!("{st} [r1-8], 0x11223344"), true),
+                (format!("{stx} [r1-8], r2"), true),
+            ] {
+                let config = Config {
+                    enabled_sbpf_versions: version..=version,
+                    ..Config::default()
+                };
+                let executable = assemble::<TestContextObject>(
+                    &format!("{instruction}\nexit"),
+                    Arc::new(BuiltinProgram::new_loader(config)),
+                )
+                .unwrap();
+                executable.parrot_compile().unwrap();
+                for regions in layouts {
+                    let mut addrs = vec![0, 5, SLOT, 9 * SLOT, u64::MAX, 0u64.wrapping_sub(len)];
+                    for (start, region_len, _) in *regions {
+                        let end = start.wrapping_add(*region_len as u64);
+                        for addr in [*start, end.wrapping_sub(len), end] {
+                            addrs.extend([addr.wrapping_sub(1), addr, addr.wrapping_add(1)]);
+                        }
+                    }
+                    for addr in addrs {
+                        let allowed = regions.iter().any(|(start, region_len, writable)| {
+                            addr.checked_sub(*start)
+                                .and_then(|offset| offset.checked_add(len))
+                                .is_some_and(|end| end <= *region_len as u64)
+                                && (*writable || !is_store)
+                        });
+                        let run = |mode| {
+                            let registers = [addr.wrapping_add(8), 0x8877665544332211];
+                            let (result, count, pc, memory) =
+                                run_in_regions(&executable, regions, registers, 2, mode);
+                            (format!("{result:?}"), count, pc, memory)
+                        };
+                        let expected = run(ExecutionMode::Interpreted);
+                        let case = format!("{version:?} {instruction} {addr:#x} {regions:x?}");
+                        assert_eq!(expected.0.starts_with("Ok"), allowed, "{case}");
+                        assert_eq!(run(ExecutionMode::Jit), expected, "{case}");
+                        assert_eq!(run(ExecutionMode::ParrotInterpreted), expected, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+declare_builtin_function!(
+    /// Cuts the input region down to the `len` bytes at `offset`, at the same address.
+    SyscallNarrowInput,
+    fn rust(
+        context_object: &mut TestContextObject,
+        offset: u64,
+        len: u64,
+        writable: u64,
+        _arg4: u64,
+        _arg5: u64,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        let mapping = &mut context_object.memory_mapping;
+        let (index, region) = mapping.find_region(ebpf::MM_INPUT_START).unwrap();
+        let host = region.host_buffer();
+        let host = host.get(offset as usize..(offset + len) as usize).unwrap();
+        let host = if writable == 0 {
+            host.immutable()
+        } else {
+            host
+        };
+        // SAFETY: The new region is a part of the previous one.
+        unsafe { mapping.replace_region(index, MemoryRegion::new(host, ebpf::MM_INPUT_START)) }?;
+        Ok(0)
+    }
+);
+
+#[test]
+fn test_memory_access_after_syscall_changes_region() {
+    let start = ebpf::MM_INPUT_START;
+    for &version in SBPFVersion::ALL {
+        for (narrow, access, instruction_count, expected) in [
+            // Redirected.
+            ((8, 8, 1), "ldxdw r0, [r6]", 10, ProgramResult::Ok(2)),
+            (
+                (8, 8, 1),
+                "stdw [r6], 3\nldxdw r0, [r6]",
+                11,
+                ProgramResult::Ok(3),
+            ),
+            // Shorter.
+            ((0, 4, 1), "ldxw r0, [r6]", 10, ProgramResult::Ok(1)),
+            (
+                (0, 4, 1),
+                "ldxdw r0, [r6]",
+                9,
+                ProgramResult::Err(EbpfError::AccessViolation(
+                    AccessType::Load,
+                    start,
+                    8,
+                    "input",
+                )),
+            ),
+            // Read-only.
+            ((0, 16, 0), "ldxdw r0, [r6]", 10, ProgramResult::Ok(1)),
+            (
+                (0, 16, 0),
+                "stdw [r6], 3",
+                9,
+                ProgramResult::Err(EbpfError::AccessViolation(
+                    AccessType::Store,
+                    start,
+                    8,
+                    "input",
+                )),
+            ),
+        ] {
+            let mut input = [0; 16];
+            input[8] = 2;
+            let (offset, len, writable) = narrow;
+            let mut loader = BuiltinProgram::new_loader(Config {
+                enabled_sbpf_versions: version..=version,
+                ..Config::default()
+            });
+            SyscallNarrowInput::register(&mut loader, "narrow_input").unwrap();
+            let executable = assemble::<TestContextObject>(
+                &format!(
+                    "
+                    mov64 r6, r1
+                    stdw [r6], 1
+                    ldxdw r0, [r6]
+                    mov64 r1, {offset}
+                    mov64 r2, {len}
+                    mov64 r3, {writable}
+                    mov64 r0, 0
+                    syscall narrow_input
+                    {access}
+                    exit"
+                ),
+                Arc::new(loader),
+            )
+            .unwrap();
+            test_interpreter_and_jit!(
+                executable,
+                &raw mut input[..],
+                TestContextObject::new(instruction_count),
+                expected,
+            );
         }
     }
 }

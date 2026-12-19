@@ -67,7 +67,9 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         k: stack_check_k,
         switch: stack_check_switch,
     } = fast_stack_access(vm, config, version);
-    let memory = std::ptr::from_mut(vm.context().active_mapping()).cast();
+    let mapping = vm.context().active_mapping();
+    let region_slots = u64::from(u32::try_from(mapping.get_regions().len()).unwrap_or(u32::MAX));
+    let memory = std::ptr::from_mut(mapping).cast();
     vm.memory_mapping = memory;
     let mut frame = Frame {
         vm: std::ptr::from_mut(vm).cast(),
@@ -91,6 +93,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         stack_base,
         stack_check_k,
         stack_check_switch,
+        region_slots,
     };
     let exit_code: u64;
     let last_pc_address: u64;
@@ -356,6 +359,11 @@ pub(super) struct Frame {
     pub(super) stack_check: u64,
     /// The host address that `off + stack_check` is relative to, see [`FastStackAccess::base`].
     pub(super) stack_base: u64,
+    /// The number of regions in `memory`, which is fixed when the mapping is created.
+    ///
+    /// At most `u32::MAX`, so that an address with its upper 32 bits below this is at least
+    /// `1 << 32` away from overflowing.
+    pub(super) region_slots: u64,
 }
 
 /// The guest-side part of starting the execution of the guest code.

@@ -2,6 +2,10 @@
 
 use super::*;
 use crate::codegen::host::AccessSize;
+use crate::memory_region::{AccessType, MappingHeader, MemoryRegion, MemoryRegionField};
+
+/// The offset of the regions from [`Frame::memory`](entry::Frame::memory).
+const REGIONS_OFFSET: i32 = MappingHeader::LAYOUT.size() as i32;
 
 /// Number of bytes [`push_for_sysv64_call`] pushes onto the stack.
 const SYSV64_STACK_ALLOCATION: i8 = (BPF_SYSV64_CLOBBERED.count_ones() * 8) as i8;
@@ -73,14 +77,24 @@ impl MemoryHelpers {
         failed: DynamicLabel,
     ) -> u32 {
         let start = address(out, base, true);
-        let slow = out.new_dynamic_label();
+        let [miss, slow] = [(); 2].map(|()| out.new_dynamic_label());
         let first_attempt = size.load_first_attempt() as usize as i64;
         let offset = i8::try_from(size.load_offset()).unwrap();
-        push_for_sysv64_call(out);
+        translate(out, size, AccessType::Load, src, miss);
+        match size {
+            AccessSize::B => x64asm!(out; movzx Rd(dst), BYTE [rax]),
+            AccessSize::H => x64asm!(out; movzx Rd(dst), WORD [rax]),
+            AccessSize::W => x64asm!(out; mov Rd(dst), DWORD [rax]),
+            AccessSize::DW => x64asm!(out; mov Rq(dst), QWORD [rax]),
+        }
         x64asm!(out
-            ; mov rsi, Rq(src)
-            ; movsx rdx, WORD [RTEMP - 6]
-            ; add rsi, rdx
+            ; pop RMETER
+            ; pop RTEMP
+            ; ret
+
+            ; =>miss
+            ;; push_for_sysv64_call(out)
+            ; mov rsi, rdx
             ; mov rdi, [DWORD frame_disp!(DWORD memory) + rbp]
             ; mov rax, QWORD first_attempt
             ;; debug_assert_sysv64_call_stack_alignment(out)
@@ -129,19 +143,45 @@ impl MemoryHelpers {
         failed: DynamicLabel,
     ) -> u32 {
         let start = address(out, base, true);
-        let slow = out.new_dynamic_label();
+        let [miss, slow] = [(); 2].map(|()| out.new_dynamic_label());
         let first_attempt = size.store_first_attempt() as usize as i64;
         let offset = i8::try_from(size.store_offset()).unwrap();
-        push_for_sysv64_call(out);
+        x64asm!(out
+            ;; translate(out, size, AccessType::Store, dst, miss)
+            ; pop RMETER
+            ; pop RTEMP
+        );
+        let value = match src {
+            Some(src) => u8::from(src),
+            None => {
+                x64asm!(out; movsxd RTEMP, DWORD [RTEMP - 4]);
+                RTEMP
+            }
+        };
+        match size {
+            AccessSize::B => x64asm!(out; mov BYTE [rax], Rb(value)),
+            AccessSize::H => x64asm!(out; mov WORD [rax], Rw(value)),
+            AccessSize::W => x64asm!(out; mov DWORD [rax], Rd(value)),
+            AccessSize::DW => x64asm!(out; mov QWORD [rax], Rq(value)),
+        }
+        x64asm!(out
+            ; ret
+
+            ; =>miss
+            ;; push_for_sysv64_call(out)
+            // The value goes into `rdx`.
+            ; mov rax, rdx
+        );
         // SUBTLE: `rsi` may be `src`, but is also the argument we pass to the sysv64 function.
         match src {
             Some(src) => x64asm!(out; mov rdx, Rq(src)),
-            None => x64asm!(out; movsxd rdx, DWORD [RTEMP - 4]),
+            None => x64asm!(out
+                ; mov RTEMP, [ BYTE SYSV64_STACK_ALLOCATION + 8 + rsp ]
+                ; movsxd rdx, DWORD [RTEMP - 4]
+            ),
         }
         x64asm!(out
-            ; mov rsi, Rq(dst)
-            ; movsx rdi, WORD [RTEMP - 6]
-            ; add rsi, rdi
+            ; mov rsi, rax
             ; mov rdi, [DWORD frame_disp!(DWORD memory) + rbp]
             ; mov rax, QWORD first_attempt
             ;; debug_assert_sysv64_call_stack_alignment(out)
@@ -178,4 +218,55 @@ impl MemoryHelpers {
         );
         start
     }
+}
+
+/// Translate the guest address (`base` + the preceding instruction's offset in `RTEMP`) into a
+/// host address in `rax`, jumping to `miss` if the region is missing or disallows access.
+///
+/// Only checks the region selected by the aligned memory layout. Since regions do not overlap,
+/// this is equivalent to [`MemoryMapping::find_region`](crate::memory_region::MemoryMapping::find_region).
+///
+/// Regions may change during syscalls or access violation handling, so each access must resolve
+/// them again. Pushes and clobbers `RTEMP` and `RMETER`, leaving the guest address in `rdx`.
+fn translate(
+    out: &mut Asm,
+    size: AccessSize,
+    access_type: AccessType,
+    base: Reg,
+    miss: DynamicLabel,
+) {
+    const fn region_field(field: MemoryRegionField) -> i32 {
+        REGIONS_OFFSET.checked_add(field as i32).unwrap()
+    }
+    let len = 1i8 << size as u8;
+    let region_size = i8::try_from(std::mem::size_of::<MemoryRegion>()).unwrap();
+    x64asm!(out
+        ; push RTEMP
+        ; push RMETER
+        ; movsx rdx, WORD [RTEMP - 6]
+        ; add rdx, Rq(base)
+        ; mov rcx, rdx
+        ; shr rcx, ebpf::VIRTUAL_ADDRESS_BITS as i8
+        ; cmp rcx, [BYTE frame_disp!(region_slots) + rbp]
+        ; jae =>miss
+        ; imul rcx, rcx, BYTE region_size
+        ; add rcx, [DWORD frame_disp!(DWORD memory) + rbp]
+    );
+    if access_type == AccessType::Store {
+        x64asm!(out
+            ; cmp BYTE [DWORD region_field(MemoryRegionField::WritableFlag) + rcx], 0
+            ; je =>miss
+        );
+    }
+    x64asm!(out
+        ; mov rax, rdx
+        ; sub rax, [DWORD region_field(MemoryRegionField::VmAddress) + rcx]
+        ; jb =>miss
+        // This cannot overflow, see `Frame::region_slots`.
+        ; add rax, BYTE len
+        ; cmp rax, [DWORD region_field(MemoryRegionField::Length) + rcx]
+        ; ja =>miss
+        ; add rax, [DWORD region_field(MemoryRegionField::HostAddress) + rcx]
+        ; sub rax, BYTE len
+    );
 }
