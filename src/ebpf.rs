@@ -19,9 +19,10 @@
 //! the list of the operation codes: <https://github.com/iovisor/bpf-docs/blob/master/eBPF.md>
 
 use crate::program::SBPFVersion;
+use alloc::vec::Vec;
 use byteorder::{ByteOrder, LittleEndian};
+use core::{fmt, hash::Hash};
 use hash32::{Hasher, Murmur3Hasher};
-use std::{fmt, hash::Hash};
 
 /// Maximum number of instructions in an eBPF program.
 pub const PROG_MAX_INSNS: usize = 65_536;

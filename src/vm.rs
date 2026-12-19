@@ -21,21 +21,22 @@ use crate::{
     program::{BuiltinFunction, BuiltinProgram, FunctionRegistry, SBPFVersion},
     static_analysis::{Analysis, DummyContextObject, RegisterTraceEntry},
 };
+use alloc::{collections::BTreeMap, vec::Vec};
+use core::{fmt::Debug, marker::PhantomData, mem::offset_of, ptr};
 // Re-export defaults for direct access without the module path.
 pub use defaults::get_stack_frame_size;
-use std::{collections::BTreeMap, fmt::Debug, marker::PhantomData, mem::offset_of, ptr};
 
+#[cfg(not(feature = "shuttle-test"))]
+use alloc::sync::Arc;
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
 #[cfg(feature = "shuttle-test")]
 use shuttle::sync::Arc;
-#[cfg(not(feature = "shuttle-test"))]
-use std::sync::Arc;
 
 /// Returns (and if not done before generates) the encryption key for the VM pointer
 pub fn get_runtime_environment_key() -> i32 {
     cfg_select! {
-        feature = "jit" => {
+        feature = "std" => {
             cfg_select! {
                 feature = "shuttle-test" => { use shuttle::rand::{thread_rng, Rng}; }
                 _ => { use rand::{thread_rng, Rng}; }
@@ -132,13 +133,12 @@ pub struct Config {
     pub reject_unregistered_static_syscalls: bool,
     /// Ratio of native host instructions per random no-op in JIT (0 = OFF)
     pub noop_instruction_rate: u32,
-    #[cfg(feature = "jit")]
     /// Enable disinfection of immediate values and offsets provided by the user in JIT
     pub sanitize_user_provided_values: bool,
     /// Use aligned memory mapping
     pub aligned_memory_mapping: bool,
     /// Allowed [SBPFVersion]s
-    pub enabled_sbpf_versions: std::ops::RangeInclusive<SBPFVersion>,
+    pub enabled_sbpf_versions: core::ops::RangeInclusive<SBPFVersion>,
     /// Size of a region when using AlignedMemoryMapping
     pub aligned_region_size: usize,
 }
@@ -160,7 +160,6 @@ impl Default for Config {
             reject_broken_elfs: false,
             reject_unregistered_static_syscalls: false,
             noop_instruction_rate: 256,
-            #[cfg(feature = "jit")]
             sanitize_user_provided_values: true,
             aligned_memory_mapping: false,
             enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V4,
@@ -417,7 +416,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
             } as u64);
 
         EbpfVm {
-            host_stack_pointer: std::ptr::null_mut(),
+            host_stack_pointer: ptr::null_mut(),
             call_depth: 0,
             context_object_pointer: ptr::NonNull::from_mut(context_object),
             context_object_lifetime: PhantomData,
@@ -477,14 +476,18 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                 }
 
                 ExecutionMode::PreferJit => {
+                    #[cfg(feature = "std")]
                     if executable.get_compiled_program().is_some() {
                         *mode = ExecutionMode::Jit;
-                    } else {
-                        *mode = ExecutionMode::Interpreted;
+                        continue 'execute;
                     }
-                    continue 'execute;
+                    *mode = ExecutionMode::Interpreted;
                 }
 
+                // Without `std` there is no JIT, so nothing can have been compiled.
+                #[cfg(not(feature = "std"))]
+                ExecutionMode::Jit => return (0, ProgramResult::Err(EbpfError::JitNotCompiled)),
+                #[cfg(feature = "std")]
                 ExecutionMode::Jit => {
                     let Some(compiled_program) = executable.get_compiled_program() else {
                         return (0, ProgramResult::Err(EbpfError::JitNotCompiled));
@@ -494,7 +497,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
                         break 'execute compiled_program.parrot_invoke(executable, self);
                     }
                     cfg_select! {
-                        all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64") => {
+                        all(not(target_os = "windows"), target_arch = "x86_64") => {
                             // JIT implements a fast path for memory accesses and it currently
                             // requires the first regions to be aligned.
                             let aligned_len = executable.get_sbpf_version().aligned_memory_regions();
@@ -526,7 +529,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
 
                 ExecutionMode::ParrotInterpreted => {
                     cfg_select! {
-                        target_arch = "x86_64" => {
+                        all(feature = "std", target_arch = "x86_64") => {
                             crate::codegen::interpret(executable, self);
                             break 'execute;
                         }
@@ -544,7 +547,7 @@ impl<'a, C: ContextObject> EbpfVm<'a, C> {
         context.consume(due_insn_count);
         let instruction_count = initial_insn_count.saturating_sub(context.get_remaining());
         let mut result = ProgramResult::Ok(0);
-        std::mem::swap(&mut result, &mut self.program_result);
+        core::mem::swap(&mut result, &mut self.program_result);
         (instruction_count, result)
     }
 
@@ -622,7 +625,7 @@ impl<C: ContextObject> EncryptedHostAddressToEbpfVm<C> {
         // produce this offset address in the first place.
         // SAFETY: The mutable reference is unique due to invariant being passed onto the caller.
         let vm = unsafe {
-            std::ptr::with_exposed_provenance_mut::<crate::vm::EbpfVm<C>>(addr as usize)
+            ptr::with_exposed_provenance_mut::<crate::vm::EbpfVm<C>>(addr as usize)
                 .as_mut()
                 .unwrap()
         };

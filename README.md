@@ -70,6 +70,12 @@ Then indicate in your source code that you want to use the crate:
 extern crate solana_sbpf;
 ```
 
+### Without the standard library
+
+The `std` feature is enabled by default. Without it this crate is `no_std` and only
+needs an allocator, but has no JIT, Parrot or debugger. All other features except
+`tracer` enable `std`.
+
 ## API
 
 The API is pretty well documented inside the source code. You should also be

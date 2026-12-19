@@ -10,6 +10,12 @@
 // copied, modified, or distributed except according to those terms.
 
 //! Virtual machine for SBPF programs.
+//!
+//! Without the `std` feature this crate is `no_std` (with `alloc`). Programs can then be loaded
+//! ([`elf::Executable::load`]), verified ([`elf::Executable::verify`]), run in the interpreter
+//! ([`vm::EbpfVm::execute_program`]), assembled, disassembled and analyzed, but there is no JIT,
+//! Parrot or debugger.
+#![cfg_attr(not(feature = "std"), no_std)]
 #![warn(missing_docs)]
 // For the long `x64asm!` blocks of `codegen`.
 #![recursion_limit = "1024"]
@@ -22,14 +28,14 @@ extern crate byteorder;
 extern crate combine;
 extern crate hash32;
 extern crate log;
-#[cfg(feature = "jit")]
+#[cfg(feature = "std")]
 extern crate rand;
 extern crate thiserror;
 
 pub mod aligned_memory;
 mod asm_parser;
 pub mod assembler;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
 pub mod codegen;
 #[cfg(feature = "debugger")]
 pub mod debugger;
@@ -40,8 +46,9 @@ pub mod elf_parser;
 pub mod error;
 pub mod insn_builder;
 pub mod interpreter;
-#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
 pub mod jit;
+#[cfg(feature = "std")]
 mod memory_management;
 pub mod memory_region;
 pub mod program;
@@ -52,7 +59,7 @@ pub mod test_syscalls;
 pub mod test_utils;
 pub mod verifier;
 pub mod vm;
-#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
 pub mod x86;
 
 trait ErrCheckedArithmetic: Sized {
