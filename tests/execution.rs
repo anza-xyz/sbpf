@@ -3038,6 +3038,115 @@ fn test_nested_calls_return() {
 }
 
 #[test]
+fn test_nested_calls_all_budgets() {
+    // Nested, recursive and sibling calls, a `callx` and a call of the next instruction, with the
+    // budget and then the call depth running out at every possible point.
+    for &sbpf_version in SBPFVersion::ALL {
+        for (max_call_depth, instruction_count, result) in [
+            (12, 116, ProgramResult::Ok(0x55)),
+            (11, 46, ProgramResult::Err(EbpfError::CallDepthExceeded)),
+            (2, 10, ProgramResult::Err(EbpfError::CallDepthExceeded)),
+            (1, 6, ProgramResult::Err(EbpfError::CallDepthExceeded)),
+        ] {
+            let config = Config {
+                enabled_sbpf_versions: sbpf_version..=sbpf_version,
+                max_call_depth,
+                ..Config::default()
+            };
+            let executable = assemble::<TestContextObject>(
+                "
+                mov64 r6, 0x11
+                mov64 r7, 0x44
+                mov64 r1, 10
+                mov64 r8, 1
+                lsh64 r8, 32
+                call function_recurse
+                call function_next
+                function_next:
+                or64 r8, 144
+                callx r8
+                mov64 r0, r6
+                add64 r0, r7
+                exit
+                function_recurse:
+                mov64 r6, r1
+                jeq r1, 0, +3
+                add64 r1, -1
+                call function_recurse
+                call function_leaf
+                exit
+                function_leaf:
+                mov64 r6, 0
+                mov64 r7, 0
+                exit",
+                Arc::new(BuiltinProgram::new_loader(config)),
+            )
+            .unwrap();
+            for budget in 0..instruction_count {
+                test_interpreter_and_jit!(
+                    executable,
+                    NO_INPUT,
+                    TestContextObject::new(budget),
+                    ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+                );
+            }
+            test_interpreter_and_jit!(
+                executable,
+                NO_INPUT,
+                TestContextObject::new(instruction_count),
+                result,
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[test]
+fn test_err_call_imm_invalid_registered_target() {
+    use solana_sbpf::vm::{CallFrame, ExecutionMode};
+    // FIXME: The JIT panics if the target is outside of the text.
+    let program = [
+        [0x18, 0x00, 0, 0, 1, 0, 0, 0], // lddw r0, 1
+        [0x00, 0x00, 0, 0, 0, 0, 0, 0],
+        [0x85, 0, 0, 0, 0x78, 0x56, 0x34, 0x12], // call 0x12345678
+        [0x95, 0, 0, 0, 0, 0, 0, 0],             // exit
+    ]
+    .concat();
+    for (target_pc, expected, final_pc) in [
+        (1, EbpfError::UnsupportedInstruction, 1),
+        (4, EbpfError::CallOutsideTextSegment, 2),
+        (1 << 31, EbpfError::CallOutsideTextSegment, 2),
+    ] {
+        let mut function_registry = FunctionRegistry::default();
+        function_registry
+            .register_function(0x12345678, *b"target", target_pc)
+            .unwrap();
+        let executable = Executable::<TestContextObject>::from_text_bytes(
+            &program,
+            Arc::new(BuiltinProgram::new_loader(Config::default())),
+            SBPFVersion::V0,
+            function_registry,
+        )
+        .unwrap();
+        executable.parrot_compile().unwrap();
+        let expected = ProgramResult::Err(expected);
+        for (name, mode) in [
+            ("interpreter", ExecutionMode::Interpreted),
+            ("parrot jit", ExecutionMode::Jit),
+            ("parrot interpreter", ExecutionMode::ParrotInterpreted),
+        ] {
+            let mut context_object = TestContextObject::new(10);
+            create_vm!(vm, &executable, &mut context_object, stack, heap, vec![]);
+            let mut mode = mode;
+            let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
+            let (_, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
+            assert_eq!(format!("{result:?}"), format!("{expected:?}"), "{name}");
+            assert_eq!(vm.registers[11], final_pc, "{name}");
+        }
+    }
+}
+
+#[test]
 fn test_tight_infinite_recursion_callx() {
     test_interpreter_and_jit_asm!(
         "

@@ -143,6 +143,10 @@ impl Generator for InterpreterGenerator {
         arch::interpreter_taken_branch(self, next_insn_in_temp);
     }
 
+    fn v0v1v2_call_imm(&mut self) {
+        arch::interpreter_v0v1v2_call_imm(self);
+    }
+
     fn meter_checked(&mut self) {
         // Intentionally empty: every step checks the meter.
     }

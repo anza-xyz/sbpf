@@ -366,7 +366,7 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
     // namesakes, and `rcx` to the machine code (jitted or interpreter step) for the first BPF
     // instruction to execute.
     let start = address(out, base, true);
-    let after_dispatch = out.new_dynamic_label();
+    let [after_dispatch, first_frame] = std::array::from_fn(|_| out.new_dynamic_label());
     let frame_size = i32::try_from(std::mem::size_of::<Frame>()).unwrap();
     x64asm!(out
         ; push rbp
@@ -381,14 +381,20 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
         ; mov [BYTE frame_disp!(exit) + rbp], rdi
         ; mov rcx, [DWORD frame_disp!(DWORD vm) + rbp]
         ;; for reg in Reg::ALL { load_bpf_register(out, reg) }
-        // Faster to pop+call than call a stack slot.
         ; pop rcx
-        ; call rcx
+        ; call =>first_frame
         // `terminate` and exit leave the exit code in `al`, the address of the instruction
         // following the last one executed in `RTEMP`, and r0 is in `rsi`.
         ;=>after_dispatch
         ; leave
         ; ret
+
+        // The last `EXIT` undoes a call like any other. It adds the topmost slot to the remaining
+        // budget, the values of the others don't matter.
+        ; =>first_frame
+        ; push 0
+        ; sub rsp, SupportingCode::CALL_FRAME_SIZE - 8
+        ; jmp rcx
     );
 
     start

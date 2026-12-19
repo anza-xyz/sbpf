@@ -31,6 +31,8 @@ pub(in crate::codegen) struct SupportingCode {
     pub(super) trace: u32,
     /// SBPFv0, v1 and v2 `CALL_IMM`.
     pub(super) v0v1v2_call_imm: u32,
+    /// Likewise for the JIT, as the address of a pointer to the code.
+    pub(super) v0v1v2_jit_call_imm: u32,
     /// SBPFv0 and v1 `CALL_REG`.
     pub(super) v0v1_callx: u32,
     /// The entrypoint to set up the machine state VM execution expects.
@@ -67,6 +69,7 @@ impl SupportingCode {
         Self::signals(&mut out);
         let call_imm = Self::call_imm(&mut out, base);
         let v0v1v2_call_imm = Self::v0v1v2_call_imm(&mut out, base);
+        let v0v1v2_jit_call_imm = Self::v0v1v2_jit_call_imm(&mut out, base, v0v1v2_call_imm);
         let (v0v1_callx, callx) = Self::callx(&mut out, base);
         let memory = MemoryHelpers::generate(&mut out, base);
         let syscall = Self::syscall(&mut out, base);
@@ -85,6 +88,7 @@ impl SupportingCode {
             call_imm,
             callx,
             v0v1v2_call_imm,
+            v0v1v2_jit_call_imm,
             v0v1_callx,
             syscall,
             #[cfg(feature = "tracer")]
@@ -316,23 +320,6 @@ fn debug_assert_sysv64_call_stack_alignment(out: &mut Asm) {
     );
 }
 
-/// Trap if the stack is not aligned for an internal call of BPF code.
-fn debug_assert_bpf_call_stack_alignment(out: &mut Asm) {
-    if !crate::codegen::debug::options().stack_checks {
-        return;
-    }
-    let (aligned, misaligned) = (out.new_dynamic_label(), out.new_dynamic_label());
-    x64asm!(out
-        ; test esp, 7
-        ; jnz =>misaligned
-        ; bt esp, 3
-        ; jc =>aligned
-        ; =>misaligned
-        ; int3
-        ; =>aligned
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,9 +327,8 @@ mod tests {
     use crate::program::SBPFVersion;
 
     fn contains_address(code: &[u8], address: u32) -> bool {
-        // `mov eax, imm32`, see `invoke_support`.
-        let mov = [&[0xb8][..], &address.to_le_bytes()].concat();
-        code.windows(mov.len()).any(|window| window == mov)
+        let address = address.to_le_bytes();
+        code.windows(address.len()).any(|window| window == address)
     }
 
     fn template_opcode(op: u8, dst: u8, src: u8) -> TemplateOpcode {
@@ -366,12 +352,13 @@ mod tests {
         let divide_helper = supports
             .divide
             .get_unsigned(DivOp::Div, Width::W64, Reg(1), Reg(2));
-        for (version, call_imm_helper) in [
-            (SBPFVersion::V0, supports.v0v1v2_call_imm),
-            (SBPFVersion::V1, supports.v0v1v2_call_imm),
-            (SBPFVersion::V2, supports.v0v1v2_call_imm),
-            (SBPFVersion::V3, supports.syscall),
-            (SBPFVersion::V4, supports.syscall),
+        let v0v1v2_call_imm = (supports.v0v1v2_jit_call_imm, supports.v0v1v2_call_imm);
+        for (version, (jit_call_imm_helper, call_imm_helper)) in [
+            (SBPFVersion::V0, v0v1v2_call_imm),
+            (SBPFVersion::V1, v0v1v2_call_imm),
+            (SBPFVersion::V2, v0v1v2_call_imm),
+            (SBPFVersion::V3, (supports.syscall, supports.syscall)),
+            (SBPFVersion::V4, (supports.syscall, supports.syscall)),
         ] {
             let divide = divide(version);
             let templates = jit_templates(version);
@@ -380,7 +367,7 @@ mod tests {
                 &templates.code[opcode.index()][..len]
             };
             assert!(contains_address(template(divide), divide_helper));
-            assert!(contains_address(template(call_imm), call_imm_helper));
+            assert!(contains_address(template(call_imm), jit_call_imm_helper));
 
             // SAFETY: `interpreter_step` points at the start of a step in the interpreter, which
             // is initialized, never mutated and never freed.

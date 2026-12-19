@@ -523,7 +523,7 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             load_next_insn_addr(out);
             out.meter_checked();
             match (version.static_syscalls(), src.0) {
-                (false, _) => invoke_support(out, SupportingCode::get().v0v1v2_call_imm),
+                (false, _) => out.v0v1v2_call_imm(),
                 (true, 1) => invoke_support(out, SupportingCode::get().call_imm),
                 (true, 0) => invoke_support(out, SupportingCode::get().syscall),
                 (true, _) => x64asm!(out; jmp ->sig_invalid_insn),
@@ -545,6 +545,18 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             bpf_validate_meter(out);
             x64asm!(out
                 ; sub RMETER, RTEMP
+                // Undo `SupportingCode::internal_call`.
+                ; pop QWORD [BYTE frame_disp!(stack_base) + rbp]
+                ; pop QWORD [BYTE frame_disp!(stack_check) + rbp]
+                ; pop R10
+                ; pop R9
+                ; pop R8
+                ; pop R7
+                ; pop R6
+                // Convert the remaining budget back to the instruction limit.
+                ; pop rax
+                ; add RMETER, rax
+                ; inc QWORD [BYTE frame_disp!(calls_remaining) + rbp]
                 ; xor eax, eax
                 ; ret
             );
@@ -681,6 +693,23 @@ pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEn
     entries[IslandEntry::SigInvalidInsn as usize] = sig_invalid_insn.wrapping_sub(start);
     entries[IslandEntry::SigMeterExceeded as usize] = sig_meter_exceeded.wrapping_sub(start);
     entries
+}
+
+/// [`Generator::v0v1v2_call_imm`] for JIT templates.
+pub(in crate::codegen) fn jit_v0v1v2_call_imm<G: Generator + ?Sized>(out: &mut G) {
+    let pointer = SupportingCode::get().v0v1v2_jit_call_imm as i32;
+    x64asm!(out
+        ; push RINSN
+        ; lea RINSN, [ DWORD 0i32 + RINSN ]
+        ;; out.template_reloc(TemplateRelocationKind::CallTarget, 0, 4, 0, ABSOLUTE_DWORD)
+        ; call QWORD [ DWORD pointer ]
+        ; pop RINSN
+    );
+}
+
+/// [`Generator::v0v1v2_call_imm`] for interpreter steps.
+pub(in crate::codegen) fn interpreter_v0v1v2_call_imm<G: Generator + ?Sized>(out: &mut G) {
+    invoke_support(out, SupportingCode::get().v0v1v2_call_imm);
 }
 
 /// [`Generator::bpf_taken_branch`] for JIT templates.

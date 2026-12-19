@@ -133,8 +133,8 @@ pub(super) mod supporting_code;
 pub(super) use entry::enter;
 use entry::frame_disp;
 pub(super) use insn::{
-    aux_template, bpf_insn, interpreter_dispatch, interpreter_taken_branch, island,
-    jit_taken_branch,
+    aux_template, bpf_insn, interpreter_dispatch, interpreter_taken_branch,
+    interpreter_v0v1v2_call_imm, island, jit_taken_branch, jit_v0v1v2_call_imm,
 };
 pub(super) use relocation::{
     TemplateRelocation, TemplateRelocationKind, MAX_JIT_TEMPLATE_SIZE, MAX_RELOCATIONS,

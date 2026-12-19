@@ -20,6 +20,9 @@ pub(in crate::codegen) enum TemplateRelocationKind {
     /// Offset from address in `RINSN` to the BPF instruction. Can be used to determine where the
     /// offset or immediate fields of the "current" BPF instruction are.
     InsnOffset,
+    /// Likewise the offset to the callee of a SBPFv0~v2 `CALL_IMM`, see
+    /// [`Instantiation::call_target`].
+    CallTarget,
     /// When BPF instruction represents a branch, and the branch is taken, the control flow has to
     /// transfer to the machine code representing the target BPF instruction's code. Offset to this
     /// machine code is what this relocation overwrites based on the BPF instruction being
@@ -76,7 +79,7 @@ impl TemplateRelocation {
             TemplateRelocationKind::TakenBranch
             | TemplateRelocationKind::SigInvalidInsn
             | TemplateRelocationKind::SigMeterExceeded => true,
-            TemplateRelocationKind::InsnOffset => false,
+            TemplateRelocationKind::InsnOffset | TemplateRelocationKind::CallTarget => false,
         };
         assert!(
             match patch.relocation.kind() {
@@ -124,6 +127,11 @@ impl TemplateRelocation {
         // Computed in `i64` to avoid overflow concerns.
         let target = match self.kind {
             TemplateRelocationKind::InsnOffset => (at.pc as i64)
+                .wrapping_mul(ebpf::INSN_SIZE as i64)
+                .wrapping_sub(at.random_key as u64 as i64),
+            // `RINSN` without the random key is the address of the second instruction.
+            TemplateRelocationKind::CallTarget => (at.call_target as i64)
+                .wrapping_sub(1)
                 .wrapping_mul(ebpf::INSN_SIZE as i64)
                 .wrapping_sub(at.random_key as u64 as i64),
             TemplateRelocationKind::TakenBranch => {

@@ -23,6 +23,9 @@ pub(super) struct Instantiation<'a> {
     pub(super) pc: usize,
     /// The `off` field of the instruction.
     pub(super) off: i16,
+    /// The callee of a SBPFv0~v2 `CALL_IMM`, or the next instruction if it is not a call to a BPF
+    /// function.
+    pub(super) call_target: usize,
     /// See [`JitProgram::random_key`].
     pub(super) random_key: u32,
 }
@@ -260,6 +263,7 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
             start_padding,
         } = self.analyze(executable);
         let bpf = executable.get_text_bytes().1;
+        let static_syscalls = executable.get_sbpf_version().static_syscalls();
         assert!(
             bpf.len() <= MAX_RANDOM_KEY as usize,
             "text section too large for the JIT"
@@ -277,6 +281,7 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
             position: 0,
             pc: 0,
             off: 0,
+            call_target: 0,
             random_key,
         };
         self.emit_island(text, &mut at);
@@ -294,6 +299,10 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
             }
             at.pc = pc;
             at.off = (insn >> 16) as i16;
+            if opcode.op() == ebpf::CALL_IMM && !static_syscalls {
+                at.call_target = internal_call_target(executable, (insn >> 32) as u32)
+                    .unwrap_or(pc.wrapping_add(1));
+            }
             if entry & PADDING_DUE != 0 {
                 if entry & ISLAND_DUE != 0 {
                     self.emit_island(text, &mut at);
@@ -368,6 +377,20 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
         }
         at.position = start.wrapping_add(len);
     }
+}
+
+/// The pc of the BPF function that a SBPFv0~v2 `CALL_IMM` of `key` calls.
+///
+/// Not inlined, as that makes `JitTemplates::compile` slower even for code without calls.
+#[cold]
+#[inline(never)]
+fn internal_call_target<C: ContextObject>(executable: &Executable<C>, key: u32) -> Option<usize> {
+    let syscalls = executable.get_loader().get_function_registry();
+    if syscalls.lookup_by_key(key).is_some() {
+        return None;
+    }
+    let (_, target_pc) = executable.get_function_registry().lookup_by_key(key)?;
+    ebpf::is_pc_in_program(executable.get_text_bytes().1, target_pc).then_some(target_pc)
 }
 
 pub(super) struct TemplateBuilder<'a, const SIZE: usize> {
