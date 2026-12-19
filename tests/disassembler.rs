@@ -182,6 +182,34 @@ function_1:
     );
 }
 
+// A relative call / jump to the next instruction needs its label printed.
+#[test]
+fn test_call_and_jump_to_next_instruction() {
+    for version in [SBPFVersion::V3, SBPFVersion::V4] {
+        for src in [
+            "entrypoint:\n    call lbb_1\nlbb_1:\n    exit\n",
+            "entrypoint:\n    ja lbb_1\nlbb_1:\n    exit\n",
+            "entrypoint:\n    jeq r1, 0, lbb_1\nlbb_1:\n    exit\n",
+        ] {
+            let config = Config {
+                enabled_sbpf_versions: version..=version,
+                ..Config::default()
+            };
+            let loader = Arc::new(BuiltinProgram::<TestContextObject>::new_loader(config));
+            let executable = assemble::<TestContextObject>(src, loader.clone()).unwrap();
+            let analysis = Analysis::from_executable(&executable).unwrap();
+            let mut disassembly = String::new();
+            analysis.disassemble(&mut disassembly).unwrap();
+            assert_eq!(src, disassembly);
+            let reassembled = assemble::<TestContextObject>(&disassembly, loader).unwrap();
+            assert_eq!(
+                executable.get_text_bytes().1,
+                reassembled.get_text_bytes().1
+            );
+        }
+    }
+}
+
 // Example for InstructionType::Endian.
 #[test]
 fn test_be32() {
