@@ -102,11 +102,11 @@ mod x86_64 {
         let templates = solana_sbpf::codegen::jit_templates(executable.get_sbpf_version());
         let mut group = c.benchmark_group(format!("compile/{name}"));
         group.throughput(Throughput::Bytes(executable.get_text_bytes().1.len() as u64));
-        #[cfg(all(feature = "jit", not(target_os = "windows")))]
+        #[cfg(all(feature = "std", not(target_os = "windows")))]
         if jit_supported {
             group.bench_function("jit", |b| b.iter(|| executable.jit_compile().unwrap()));
         }
-        #[cfg(not(all(feature = "jit", not(target_os = "windows"))))]
+        #[cfg(not(all(feature = "std", not(target_os = "windows"))))]
         let _ = jit_supported;
         group.bench_function("parrot", |b| {
             b.iter(|| templates.compile(executable).unwrap())

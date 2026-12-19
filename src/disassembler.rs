@@ -39,12 +39,6 @@ fn alu_reg_str(name: &str, insn: &ebpf::Insn) -> String {
 
 #[inline]
 fn byteswap_str(name: &str, insn: &ebpf::Insn) -> String {
-    match insn.imm {
-        16 | 32 | 64 => {}
-        _ => {
-            log::warn!("Invalid offset value for {name} insn");
-        }
-    }
     format!("{}{} r{}", name, insn.imm, insn.dst)
 }
 

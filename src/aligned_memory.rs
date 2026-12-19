@@ -1,10 +1,7 @@
 //! Aligned memory
 
-use std::{
-    alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout},
-    mem,
-    ptr::NonNull,
-};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc, handle_alloc_error, Layout};
+use core::{mem, ptr::NonNull};
 
 use crate::memory_region::{HostBuffer, HostMemoryObject};
 
@@ -112,6 +109,7 @@ impl<const ALIGN: usize> AlignedMemory<ALIGN> {
     }
 
     /// Grows memory with `value` repeated `num` times starting at the `write_index`
+    #[cfg(feature = "std")]
     pub fn fill_write(&mut self, num: usize, value: u8) -> std::io::Result<()> {
         let (ptr, new_len) = self.mem.write_ptr_for(num).ok_or_else(|| {
             std::io::Error::new(
@@ -171,6 +169,7 @@ impl<const ALIGN: usize> Clone for AlignedMemory<ALIGN> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<const ALIGN: usize> std::io::Write for AlignedMemory<ALIGN> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let (ptr, new_len) = self.mem.write_ptr_for(buf.len()).ok_or_else(|| {
@@ -198,7 +197,7 @@ impl<const ALIGN: usize, T: AsRef<[u8]>> From<T> for AlignedMemory<ALIGN> {
 
 unsafe impl<const A: usize> HostMemoryObject for &AlignedMemory<A> {
     fn host(self) -> HostBuffer {
-        HostBuffer::Immutable(std::ptr::slice_from_raw_parts(
+        HostBuffer::Immutable(core::ptr::slice_from_raw_parts(
             self.mem.ptr.as_ptr(),
             self.len(),
         ))
@@ -207,7 +206,7 @@ unsafe impl<const A: usize> HostMemoryObject for &AlignedMemory<A> {
 
 unsafe impl<const A: usize> HostMemoryObject for &mut AlignedMemory<A> {
     fn host(self) -> HostBuffer {
-        HostBuffer::Mutable(std::ptr::slice_from_raw_parts_mut(
+        HostBuffer::Mutable(core::ptr::slice_from_raw_parts_mut(
             self.mem.ptr.as_ptr(),
             self.len(),
         ))
@@ -243,8 +242,8 @@ impl<const ALIGN: usize> Drop for AlignedVec<ALIGN> {
     }
 }
 
-impl<const A: usize> std::fmt::Debug for AlignedVec<A> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<const A: usize> core::fmt::Debug for AlignedVec<A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_list().entries(self.as_slice()).finish()
     }
 }
@@ -317,6 +316,7 @@ impl<const ALIGN: usize> AlignedVec<ALIGN> {
 
     /// Similar to [`write_ptr`], but checks that there is room for the write.
     /// Returns (pointer, new_length)
+    #[cfg(feature = "std")]
     fn write_ptr_for(&mut self, bytes: usize) -> Option<(*mut u8, usize)> {
         let ptr = self.write_ptr();
         let new_len = self
