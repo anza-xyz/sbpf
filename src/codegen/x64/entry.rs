@@ -374,8 +374,14 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
         ; sub rsp, frame_size
         ; push rcx
         ; lea rdi, [rbp + frame_size.wrapping_neg()]
-        ; mov ecx, frame_size / 8
-        ; rep movsq // SYSV ABI: The direction flag is clear on function entry.
+        // Copy the frame in 16-byte moves, as `rep movsq` is slow to start for a copy this small.
+        // `Frame` is `align(16)`, so its size is a multiple of 16 and a copy never overruns it.
+        ;; for offset in (0..frame_size).step_by(16) {
+            x64asm!(out
+                ; movups xmm0, [rsi + offset]
+                ; movups [rdi + offset], xmm0
+            );
+        }
         // `exit` jumps to `after_dispatch` from whatever depth of internal calls it's at.
         ; lea rdi, [ => after_dispatch ]
         ; mov [BYTE frame_disp!(exit) + rbp], rdi
