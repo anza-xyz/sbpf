@@ -4,16 +4,18 @@ use byteorder::{ByteOrder, LittleEndian};
 use solana_sbpf::{
     aligned_memory::AlignedMemory,
     assert_error, ebpf,
-    elf::{ElfError, Executable},
+    elf::{load_and_verify, ElfError, Executable, VerifiedElf},
     elf_parser::{
         consts::{ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_NONE, EM_BPF, ET_REL},
         types::{Elf64Ehdr, Elf64Phdr, Elf64Shdr},
         Elf64, ElfParserError, DEBUG_SYMBOL_NAME_LENGTH_MAXIMUM, SECTION_NAME_LENGTH_MAXIMUM,
     },
+    error::EbpfError,
     memory_region::{AccessType, MemoryMapping, MemoryRegion},
     program::{BuiltinFunctionDefinition, BuiltinProgram, FunctionRegistry, SBPFVersion},
     test_syscalls,
     test_utils::TestContextObject,
+    verifier::RequisiteVerifier,
     vm::Config,
 };
 use std::{fs::File, io::Read, sync::Arc};
@@ -751,6 +753,103 @@ fn test_load_with_strict_parser_unaligned() {
                         );
                     }
                     _ => assert_eq!(expected.as_ref().err(), result.as_ref().err()),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_load_and_verify() {
+    let new_loader = |config: Config| {
+        let mut loader = BuiltinProgram::new_loader(config);
+        test_syscalls::SyscallString::register(&mut loader, "log").unwrap();
+        test_syscalls::SyscallU64::register(&mut loader, "log_64").unwrap();
+        Arc::new(loader)
+    };
+    let loaders = [
+        loader(),
+        loader_with_labels(),
+        new_loader(Config {
+            reject_broken_elfs: true,
+            ..Config::default()
+        }),
+        new_loader(Config {
+            enabled_sbpf_versions: SBPFVersion::V3..=SBPFVersion::V4,
+            ..Config::default()
+        }),
+    ];
+
+    let max_misalignment = 37;
+    for entry in std::fs::read_dir("tests/elfs").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "so") {
+            continue;
+        }
+        let elf_bytes = std::fs::read(path).unwrap();
+
+        // Truncate the ELF. In the small ones, break the headers one byte at a
+        // time, and the rest one instruction at a time.
+        let mut variants = vec![elf_bytes.clone()];
+        for len in [
+            0,
+            63,
+            64,
+            120,
+            176,
+            elf_bytes.len() / 2,
+            elf_bytes.len() - 1,
+        ] {
+            variants.push(elf_bytes[..len.min(elf_bytes.len())].to_vec());
+        }
+        let corrupted_offsets = if elf_bytes.len() <= 4096 {
+            (0..elf_bytes.len().min(176))
+                .chain((176..elf_bytes.len()).step_by(ebpf::INSN_SIZE))
+                .collect()
+        } else {
+            vec![]
+        };
+        for offset in corrupted_offsets {
+            let mut variant = elf_bytes.clone();
+            variant[offset] ^= 0xFF;
+            variants.push(variant);
+        }
+
+        let mut buffer =
+            AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(elf_bytes.len() + max_misalignment);
+        for variant in &variants {
+            for misalignment in [0, 1, max_misalignment] {
+                let range = misalignment..misalignment + variant.len();
+                buffer.as_slice_mut()[range.clone()].copy_from_slice(variant);
+                let bytes = &buffer.as_slice()[range];
+                for loader in &loaders {
+                    let expected = ElfExecutable::load(bytes, loader.clone())
+                        .map_err(EbpfError::from)
+                        .and_then(|executable| {
+                            executable.verify::<RequisiteVerifier>()?;
+                            Ok(executable)
+                        });
+                    let result = load_and_verify::<RequisiteVerifier, _>(bytes, loader.clone())
+                        .map(VerifiedElf::into_executable);
+                    match (&expected, &result) {
+                        (Ok(expected), Ok(result)) => {
+                            assert_eq!(expected.get_sbpf_version(), result.get_sbpf_version());
+                            assert_eq!(expected.get_text_bytes(), result.get_text_bytes());
+                            assert_eq!(expected.get_ro_section(), result.get_ro_section());
+                            assert_eq!(
+                                expected.get_entrypoint_instruction_offset(),
+                                result.get_entrypoint_instruction_offset()
+                            );
+                            assert_eq!(
+                                expected.get_function_registry(),
+                                result.get_function_registry()
+                            );
+                        }
+                        _ => assert_eq!(
+                            format!("{:?}", expected.as_ref().err()),
+                            format!("{:?}", result.as_ref().err())
+                        ),
+                    }
                 }
             }
         }

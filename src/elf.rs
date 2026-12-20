@@ -247,6 +247,79 @@ struct StrictLayout {
     entry_pc: usize,
 }
 
+/// An ELF that passed [`load_and_verify`].
+///
+/// A strictly parsed ELF still borrows its bytes, and is only copied by
+/// [`Self::into_executable`].
+pub struct VerifiedElf<'a, C: ContextObject>(VerifiedElfInner<'a, C>);
+
+enum VerifiedElfInner<'a, C: ContextObject> {
+    Borrowed {
+        bytes: &'a [u8],
+        layout: StrictLayout,
+        sbpf_version: SBPFVersion,
+        loader: Arc<BuiltinProgram<C>>,
+    },
+    // Relocation already copied the ELF.
+    Owned(Executable<C>),
+}
+
+impl<C: ContextObject> VerifiedElf<'_, C> {
+    /// Converts into an executable, copying the ELF if it is still borrowed.
+    pub fn into_executable(self) -> Executable<C> {
+        match self.0 {
+            VerifiedElfInner::Borrowed {
+                bytes,
+                layout,
+                sbpf_version,
+                loader,
+            } => {
+                let mut executable = Executable::from_strict_layout(bytes, layout, loader);
+                executable.sbpf_version = sbpf_version;
+                executable
+            }
+            VerifiedElfInner::Owned(executable) => executable,
+        }
+    }
+}
+
+/// Loads and verifies an ELF, with the same result as [`Executable::load`]
+/// followed by [`Executable::verify`].
+///
+/// A strictly parsed ELF is checked in place, and is only copied if the result
+/// is converted with [`VerifiedElf::into_executable`].
+pub fn load_and_verify<V: Verifier, C: ContextObject>(
+    bytes: &[u8],
+    loader: Arc<BuiltinProgram<C>>,
+) -> Result<VerifiedElf<'_, C>, EbpfError> {
+    let sbpf_version = get_sbpf_version(bytes).map_err(ElfError::from)?;
+    let config = loader.get_config();
+    if !config.enabled_sbpf_versions.contains(&sbpf_version) {
+        return Err(ElfError::UnsupportedSBPFVersion.into());
+    }
+
+    if !sbpf_version.enable_stricter_elf_headers() {
+        let mut executable = Executable::load_with_lenient_parser(bytes, loader)?;
+        executable.sbpf_version = sbpf_version;
+        executable.verify::<V>()?;
+        return Ok(VerifiedElf(VerifiedElfInner::Owned(executable)));
+    }
+
+    let layout = Executable::<C>::parse_strict(bytes).map_err(ElfError::from)?;
+    V::verify(
+        &bytes[layout.text_section_range.clone()],
+        sbpf_version,
+        config,
+        loader.get_function_registry(),
+    )?;
+    Ok(VerifiedElf(VerifiedElfInner::Borrowed {
+        bytes,
+        layout,
+        sbpf_version,
+        loader,
+    }))
+}
+
 #[derive(Debug, PartialEq)]
 enum RoStorage {
     Reconstructed(Vec<u8>),
