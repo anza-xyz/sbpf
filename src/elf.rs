@@ -236,6 +236,17 @@ impl BpfRelocationType {
     }
 }
 
+/// The layout of an ELF that passed [`Executable::parse_strict`].
+struct StrictLayout {
+    file_header: Elf64Ehdr,
+    file_header_range: Range<usize>,
+    program_header_table_range: Range<usize>,
+    bytecode_header: Elf64Phdr,
+    ro_section_range: Range<usize>,
+    text_section_range: Range<usize>,
+    entry_pc: usize,
+}
+
 #[derive(Debug, PartialEq)]
 enum RoStorage {
     Reconstructed(Vec<u8>),
@@ -513,6 +524,12 @@ impl<C: ContextObject> Executable<C> {
         bytes: &[u8],
         loader: Arc<BuiltinProgram<C>>,
     ) -> Result<Self, ElfParserError> {
+        let layout = Self::parse_strict(bytes)?;
+        Ok(Self::from_strict_layout(bytes, layout, loader))
+    }
+
+    /// Checks an ELF against the strict ruleset, in place.
+    fn parse_strict(bytes: &[u8]) -> Result<StrictLayout, ElfParserError> {
         use crate::elf_parser::consts::{ELFMAG, EV_CURRENT, PF_R, PF_X, PT_LOAD};
 
         let file_header_range = 0..mem::size_of::<Elf64Ehdr>();
@@ -598,7 +615,6 @@ impl<C: ContextObject> Executable<C> {
             program_header_table_range.end..program_header_table_range.end,
             |rodata_header| rodata_header.file_range().unwrap_or_default(),
         );
-        let text_section_vaddr = bytecode_header.p_vaddr;
         let text_section_range = bytecode_header.file_range().unwrap_or_default();
 
         if !bytecode_header.vm_range().contains(
@@ -616,7 +632,33 @@ impl<C: ContextObject> Executable<C> {
             .checked_div(ebpf::INSN_SIZE as u64)
             .unwrap_or_default() as usize;
 
-        // Only copy the ELF once it has passed every check.
+        Ok(StrictLayout {
+            file_header,
+            file_header_range,
+            program_header_table_range,
+            bytecode_header,
+            ro_section_range,
+            text_section_range,
+            entry_pc,
+        })
+    }
+
+    /// Builds an executable from an ELF that passed [`Self::parse_strict`],
+    /// copying its bytes.
+    fn from_strict_layout(
+        bytes: &[u8],
+        layout: StrictLayout,
+        loader: Arc<BuiltinProgram<C>>,
+    ) -> Self {
+        let StrictLayout {
+            file_header,
+            file_header_range,
+            program_header_table_range,
+            bytecode_header,
+            ro_section_range,
+            text_section_range,
+            entry_pc,
+        } = layout;
         let aligned_memory = AlignedMemory::<{ HOST_ALIGN }>::from_slice(bytes);
 
         let config = loader.get_config();
@@ -636,21 +678,21 @@ impl<C: ContextObject> Executable<C> {
             FunctionRegistry::<usize>::default()
         };
 
-        Ok(Self {
+        Self {
             sbpf_version: SBPFVersion::Reserved, // Is set in Self::load()
             ro_storage: RoStorage::Elf {
                 bytes: aligned_memory,
                 range: ro_section_range,
             },
             ro_section_vaddr: ebpf::MM_RODATA_START,
-            text_section_vaddr,
+            text_section_vaddr: bytecode_header.p_vaddr,
             text_section_range,
             entry_pc,
             function_registry,
             loader,
             #[cfg(feature = "std")]
             compiled_program: None.into(),
-        })
+        }
     }
 
     /// Collects the function labels of a strictly parsed ELF from its static
