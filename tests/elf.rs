@@ -711,3 +711,48 @@ fn test_parse_program_header_unaligned() {
         Elf64::parse_program_header_unaligned,
     );
 }
+
+#[test]
+fn test_load_with_strict_parser_unaligned() {
+    let elf_bytes = std::fs::read("tests/elfs/strict_header.so").expect("failed to read elf file");
+    let headers_len = std::mem::size_of::<Elf64Ehdr>() + 2 * std::mem::size_of::<Elf64Phdr>();
+    let header_align = std::mem::align_of::<Elf64Ehdr>();
+    assert!(header_align > 1);
+
+    let mut buffer =
+        AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(elf_bytes.len() + header_align);
+    for loader in [loader(), loader_with_labels()] {
+        // Break the headers one byte at a time, then leave them intact.
+        for corrupted_offset in (0..headers_len).map(Some).chain([None]) {
+            let mut elf_bytes = elf_bytes.clone();
+            if let Some(offset) = corrupted_offset {
+                elf_bytes[offset] ^= 0xFF;
+            }
+            let mut load_at = |offset: usize| {
+                let range = offset..offset + elf_bytes.len();
+                buffer.as_slice_mut()[range.clone()].copy_from_slice(&elf_bytes);
+                ElfExecutable::load_with_strict_parser(&buffer.as_slice()[range], loader.clone())
+            };
+
+            let expected = load_at(0);
+            for misalignment in 1..header_align {
+                let result = load_at(misalignment);
+                match (&expected, &result) {
+                    (Ok(expected), Ok(result)) => {
+                        assert_eq!(expected.get_text_bytes(), result.get_text_bytes());
+                        assert_eq!(expected.get_ro_section(), result.get_ro_section());
+                        assert_eq!(
+                            expected.get_entrypoint_instruction_offset(),
+                            result.get_entrypoint_instruction_offset()
+                        );
+                        assert_eq!(
+                            expected.get_function_registry(),
+                            result.get_function_registry()
+                        );
+                    }
+                    _ => assert_eq!(expected.as_ref().err(), result.as_ref().err()),
+                }
+            }
+        }
+    }
+}

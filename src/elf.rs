@@ -515,11 +515,8 @@ impl<C: ContextObject> Executable<C> {
     ) -> Result<Self, ElfParserError> {
         use crate::elf_parser::consts::{ELFMAG, EV_CURRENT, PF_R, PF_X, PT_LOAD};
 
-        let aligned_memory = AlignedMemory::<{ HOST_ALIGN }>::from_slice(bytes);
-        let elf_bytes = aligned_memory.as_slice();
-
         let file_header_range = 0..mem::size_of::<Elf64Ehdr>();
-        let file_header = Elf64::parse_file_header_unaligned(elf_bytes, file_header_range.start)?;
+        let file_header = Elf64::parse_file_header_unaligned(bytes, file_header_range.start)?;
         let program_header_table_range = mem::size_of::<Elf64Ehdr>()
             ..mem::size_of::<Elf64Phdr>()
                 .saturating_mul(file_header.e_phnum as usize)
@@ -541,7 +538,7 @@ impl<C: ContextObject> Executable<C> {
             || file_header.e_ehsize != mem::size_of::<Elf64Ehdr>() as u16
             || file_header.e_phentsize != mem::size_of::<Elf64Phdr>() as u16
             || file_header.e_phnum == 0
-            || program_header_table_range.end > elf_bytes.len()
+            || program_header_table_range.end > bytes.len()
         // file_header.e_shentsize
         // file_header.e_shnum
         // file_header.e_shstrndx
@@ -555,7 +552,7 @@ impl<C: ContextObject> Executable<C> {
         ];
         let first_program_header_start = program_header_table_range.start;
         let first_program_header =
-            Elf64::parse_program_header_unaligned(elf_bytes, first_program_header_start)?;
+            Elf64::parse_program_header_unaligned(bytes, first_program_header_start)?;
         let (rodata_header, bytecode_header) =
             if first_program_header.p_flags != EXPECTED_PROGRAM_HEADERS[0].0 {
                 // If the first program header is not marked as PF_R (readonly),
@@ -567,7 +564,7 @@ impl<C: ContextObject> Executable<C> {
                 let second_program_header_start =
                     first_program_header_start.saturating_add(mem::size_of::<Elf64Phdr>());
                 let second_program_header =
-                    Elf64::parse_program_header_unaligned(elf_bytes, second_program_header_start)?;
+                    Elf64::parse_program_header_unaligned(bytes, second_program_header_start)?;
                 (Some(first_program_header), second_program_header)
             };
         let mut expected_offset = program_header_table_range.end as u64;
@@ -582,13 +579,13 @@ impl<C: ContextObject> Executable<C> {
             if program_header.p_type != PT_LOAD
                 || program_header.p_flags != *p_flags
                 || program_header.p_offset != expected_offset
-                || program_header.p_offset >= elf_bytes.len() as u64
+                || program_header.p_offset >= bytes.len() as u64
                 || program_header.p_offset.checked_rem(ebpf::INSN_SIZE as u64) != Some(0)
                 || program_header.p_vaddr != *p_vaddr
                 || program_header.p_paddr != *p_vaddr
                 || program_header.p_filesz != program_header.p_memsz
                 || program_header.p_filesz
-                    > (elf_bytes.len() as u64).saturating_sub(program_header.p_offset)
+                    > (bytes.len() as u64).saturating_sub(program_header.p_offset)
                 || program_header.p_filesz.checked_rem(ebpf::INSN_SIZE as u64) != Some(0)
                 || program_header.p_memsz >= ebpf::MM_REGION_SIZE
             {
@@ -619,13 +616,16 @@ impl<C: ContextObject> Executable<C> {
             .checked_div(ebpf::INSN_SIZE as u64)
             .unwrap_or_default() as usize;
 
+        // Only copy the ELF once it has passed every check.
+        let aligned_memory = AlignedMemory::<{ HOST_ALIGN }>::from_slice(bytes);
+
         let config = loader.get_config();
         // Labels are debug information, so anything that goes wrong while
         // collecting them leaves the executable without labels instead of
         // failing the load.
         let function_registry = if config.enable_symbol_and_section_labels {
             Self::parse_debug_labels(
-                elf_bytes,
+                aligned_memory.as_slice(),
                 &file_header,
                 file_header_range,
                 program_header_table_range,
