@@ -8,6 +8,7 @@ pub type Elf64Off = u64;
 pub type Elf64Section = u16;
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
 #[repr(C)]
 pub struct ElfIdent {
     pub ei_mag: [u8; 4],
@@ -20,6 +21,7 @@ pub struct ElfIdent {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
 #[repr(C)]
 pub struct Elf64Ehdr {
     pub e_ident: ElfIdent,

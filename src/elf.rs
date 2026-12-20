@@ -518,7 +518,8 @@ impl<C: ContextObject> Executable<C> {
         let aligned_memory = AlignedMemory::<{ HOST_ALIGN }>::from_slice(bytes);
         let elf_bytes = aligned_memory.as_slice();
 
-        let (file_header_range, file_header) = Elf64::parse_file_header(elf_bytes)?;
+        let file_header_range = 0..mem::size_of::<Elf64Ehdr>();
+        let file_header = Elf64::parse_file_header_unaligned(elf_bytes, file_header_range.start)?;
         let program_header_table_range = mem::size_of::<Elf64Ehdr>()
             ..mem::size_of::<Elf64Phdr>()
                 .saturating_mul(file_header.e_phnum as usize)
@@ -622,7 +623,7 @@ impl<C: ContextObject> Executable<C> {
         let function_registry = if config.enable_symbol_and_section_labels {
             Self::parse_debug_labels(
                 elf_bytes,
-                file_header,
+                &file_header,
                 file_header_range,
                 program_header_table_range,
                 bytecode_header,

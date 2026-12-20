@@ -2,6 +2,7 @@
 
 use byteorder::{ByteOrder, LittleEndian};
 use solana_sbpf::{
+    aligned_memory::AlignedMemory,
     assert_error, ebpf,
     elf::{ElfError, Executable},
     elf_parser::{
@@ -653,4 +654,41 @@ fn test_long_dynamic_symbol_name() {
         ElfExecutable::load(&elf_bytes, loader_with_labels()),
         "UnknownSymbol"
     );
+}
+
+#[test]
+fn test_parse_file_header_unaligned() {
+    let header_len = std::mem::size_of::<Elf64Ehdr>();
+    let header_align = std::mem::align_of::<Elf64Ehdr>();
+    assert!(header_align > 1);
+
+    let header_bytes = (0..header_len as u8).collect::<Vec<_>>();
+
+    // Fail - Truncated header
+    let err = Elf64::parse_file_header_unaligned(&header_bytes[..header_len - 1], 0).unwrap_err();
+    assert_eq!(err, ElfParserError::OutOfBounds);
+
+    // Fail - Offset reads past the end
+    let err = Elf64::parse_file_header_unaligned(&header_bytes, 1).unwrap_err();
+    assert_eq!(err, ElfParserError::OutOfBounds);
+
+    // Fail - Offset overflows
+    let err = Elf64::parse_file_header_unaligned(&header_bytes, usize::MAX).unwrap_err();
+    assert_eq!(err, ElfParserError::OutOfBounds);
+
+    // Set up our initial, aligned buffer.
+    let mut buffer = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(header_len + header_align);
+    buffer.as_slice_mut()[..header_len].copy_from_slice(&header_bytes);
+    let expected_header = Elf64::parse_file_header(buffer.as_slice())
+        .unwrap()
+        .1
+        .clone();
+
+    // Success
+    for misalignment in 1..header_align {
+        buffer.as_slice_mut()[misalignment..header_len + misalignment]
+            .copy_from_slice(&header_bytes);
+        let header = Elf64::parse_file_header_unaligned(buffer.as_slice(), misalignment).unwrap();
+        assert_eq!(header, expected_header);
+    }
 }
