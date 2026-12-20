@@ -656,39 +656,58 @@ fn test_long_dynamic_symbol_name() {
     );
 }
 
-#[test]
-fn test_parse_file_header_unaligned() {
-    let header_len = std::mem::size_of::<Elf64Ehdr>();
-    let header_align = std::mem::align_of::<Elf64Ehdr>();
+fn assert_parses_unaligned<T: std::fmt::Debug + PartialEq>(
+    parse_aligned: impl Fn(&[u8]) -> T,
+    parse_unaligned: impl Fn(&[u8], usize) -> Result<T, ElfParserError>,
+) {
+    let header_len = std::mem::size_of::<T>();
+    let header_align = std::mem::align_of::<T>();
     assert!(header_align > 1);
 
     let header_bytes = (0..header_len as u8).collect::<Vec<_>>();
 
     // Fail - Truncated header
-    let err = Elf64::parse_file_header_unaligned(&header_bytes[..header_len - 1], 0).unwrap_err();
+    let err = parse_unaligned(&header_bytes[..header_len - 1], 0).unwrap_err();
     assert_eq!(err, ElfParserError::OutOfBounds);
 
     // Fail - Offset reads past the end
-    let err = Elf64::parse_file_header_unaligned(&header_bytes, 1).unwrap_err();
+    let err = parse_unaligned(&header_bytes, 1).unwrap_err();
     assert_eq!(err, ElfParserError::OutOfBounds);
 
     // Fail - Offset overflows
-    let err = Elf64::parse_file_header_unaligned(&header_bytes, usize::MAX).unwrap_err();
+    let err = parse_unaligned(&header_bytes, usize::MAX).unwrap_err();
     assert_eq!(err, ElfParserError::OutOfBounds);
 
     // Set up our initial, aligned buffer.
     let mut buffer = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(header_len + header_align);
     buffer.as_slice_mut()[..header_len].copy_from_slice(&header_bytes);
-    let expected_header = Elf64::parse_file_header(buffer.as_slice())
-        .unwrap()
-        .1
-        .clone();
+    let expected_header = parse_aligned(buffer.as_slice());
 
     // Success
     for misalignment in 1..header_align {
         buffer.as_slice_mut()[misalignment..header_len + misalignment]
             .copy_from_slice(&header_bytes);
-        let header = Elf64::parse_file_header_unaligned(buffer.as_slice(), misalignment).unwrap();
+        let header = parse_unaligned(buffer.as_slice(), misalignment).unwrap();
         assert_eq!(header, expected_header);
     }
+}
+
+#[test]
+fn test_parse_file_header_unaligned() {
+    assert_parses_unaligned(
+        |bytes| Elf64::parse_file_header(bytes).unwrap().1.clone(),
+        Elf64::parse_file_header_unaligned,
+    );
+}
+
+#[test]
+fn test_parse_program_header_unaligned() {
+    assert_parses_unaligned(
+        |bytes| {
+            Elf64::slice_from_bytes::<Elf64Phdr>(bytes, 0..std::mem::size_of::<Elf64Phdr>())
+                .unwrap()[0]
+                .clone()
+        },
+        Elf64::parse_program_header_unaligned,
+    );
 }

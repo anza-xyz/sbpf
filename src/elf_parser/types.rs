@@ -41,6 +41,7 @@ pub struct Elf64Ehdr {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
 #[repr(C)]
 pub struct Elf64Phdr {
     pub p_type: Elf64Word,

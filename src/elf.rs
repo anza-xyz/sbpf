@@ -553,22 +553,32 @@ impl<C: ContextObject> Executable<C> {
             (PF_R, ebpf::MM_RODATA_START),   // read only data
             (PF_X, ebpf::MM_BYTECODE_START), // byte code
         ];
-        let program_header_table =
-            Elf64::slice_from_bytes::<Elf64Phdr>(elf_bytes, program_header_table_range.clone())?;
-        let mut expected_program_headers = EXPECTED_PROGRAM_HEADERS.iter();
-        let skip_rodata_program_header =
-            program_header_table[0].p_flags != EXPECTED_PROGRAM_HEADERS[0].0;
-        if skip_rodata_program_header {
-            // If the first program header is not marked as PF_R (readonly),
-            // then expect to start at the second program header instead.
-            expected_program_headers.next();
-        } else if file_header.e_phnum < 2 {
-            return Err(ElfParserError::InvalidFileHeader);
-        }
+        let first_program_header_start = program_header_table_range.start;
+        let first_program_header =
+            Elf64::parse_program_header_unaligned(elf_bytes, first_program_header_start)?;
+        let (rodata_header, bytecode_header) =
+            if first_program_header.p_flags != EXPECTED_PROGRAM_HEADERS[0].0 {
+                // If the first program header is not marked as PF_R (readonly),
+                // then expect it to be the bytecode instead.
+                (None, first_program_header)
+            } else if file_header.e_phnum < 2 {
+                return Err(ElfParserError::InvalidFileHeader);
+            } else {
+                let second_program_header_start =
+                    first_program_header_start.saturating_add(mem::size_of::<Elf64Phdr>());
+                let second_program_header =
+                    Elf64::parse_program_header_unaligned(elf_bytes, second_program_header_start)?;
+                (Some(first_program_header), second_program_header)
+            };
         let mut expected_offset = program_header_table_range.end as u64;
-        for (program_header, (p_flags, p_vaddr)) in
-            program_header_table.iter().zip(expected_program_headers)
-        {
+        let program_headers = rodata_header
+            .iter()
+            .zip(&EXPECTED_PROGRAM_HEADERS[..1])
+            .chain(std::iter::once((
+                &bytecode_header,
+                &EXPECTED_PROGRAM_HEADERS[1],
+            )));
+        for (program_header, (p_flags, p_vaddr)) in program_headers {
             if program_header.p_type != PT_LOAD
                 || program_header.p_flags != *p_flags
                 || program_header.p_offset != expected_offset
@@ -587,17 +597,10 @@ impl<C: ContextObject> Executable<C> {
             expected_offset = expected_offset.saturating_add(program_header.p_filesz);
         }
 
-        let (ro_section_range, bytecode_header) = if skip_rodata_program_header {
-            (
-                program_header_table_range.end..program_header_table_range.end,
-                &program_header_table[0],
-            )
-        } else {
-            (
-                program_header_table[0].file_range().unwrap_or_default(),
-                &program_header_table[1],
-            )
-        };
+        let ro_section_range = rodata_header.map_or(
+            program_header_table_range.end..program_header_table_range.end,
+            |rodata_header| rodata_header.file_range().unwrap_or_default(),
+        );
         let text_section_vaddr = bytecode_header.p_vaddr;
         let text_section_range = bytecode_header.file_range().unwrap_or_default();
 
@@ -626,7 +629,7 @@ impl<C: ContextObject> Executable<C> {
                 &file_header,
                 file_header_range,
                 program_header_table_range,
-                bytecode_header,
+                &bytecode_header,
             )
             .unwrap_or_default()
         } else {

@@ -308,6 +308,17 @@ impl<'a> Elf64<'a> {
         unsafe { Self::read_from_bytes_unaligned(elf_bytes, offset) }
     }
 
+    /// Parses the program header at `elf_bytes[offset..]`, which may be
+    /// unaligned.
+    pub fn parse_program_header_unaligned(
+        elf_bytes: &[u8],
+        offset: usize,
+    ) -> Result<Elf64Phdr, ElfParserError> {
+        // Safety: `Elf64Phdr` is `repr(C)` and holds only integers, so every
+        // bit pattern is a valid `Elf64Phdr`.
+        unsafe { Self::read_from_bytes_unaligned(elf_bytes, offset) }
+    }
+
     /// Parses the program header table.
     pub fn parse_program_header_table(
         elf_bytes: &'a [u8],
