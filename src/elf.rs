@@ -453,6 +453,10 @@ impl<C: ContextObject> Executable<C> {
             )?;
             0
         };
+        // The verifier rejects empty text.
+        if entry_pc != 0 && entry_pc >= text_bytes.len() / ebpf::INSN_SIZE {
+            return Err(ElfError::EntrypointOutOfBounds);
+        }
         Ok(Self {
             sbpf_version,
             ro_storage: RoStorage::Elf {
