@@ -619,7 +619,7 @@ impl MemoryMapping {
         let slot_mask = self.header.slot_size().wrapping_sub(1);
         debug_assert_eq!(region.vm_addr, vm_addr & !slot_mask);
         let offset = vm_addr & slot_mask;
-        if offset.wrapping_add(len) > host.len() as u64 {
+        if offset.saturating_add(len) > host.len() as u64 {
             return None;
         }
         // SAFETY: `offset + len` is within the host buffer.
@@ -1381,6 +1381,25 @@ mod test {
             m.find_region(ebpf::MM_REGION_SIZE * 2 + 3).unwrap().1.host,
         );
         assert!(m.find_region(ebpf::MM_REGION_SIZE * 3 + 4).is_none());
+    }
+
+    #[test]
+    fn test_aligned_map_length_overflow() {
+        let mut mem = [0u8; 64];
+        let regions = vec![MemoryRegion::new(&raw mut mem, ebpf::MM_INPUT_START)];
+        let m = unsafe { sbpfv3_mapping_input_regions(regions).unwrap() };
+        for access_type in [AccessType::Load, AccessType::Store] {
+            // Ends exactly at the end of the region.
+            assert!(m.map(access_type, ebpf::MM_INPUT_START + 16, 48).is_ok());
+            // One byte past the end.
+            let r = m.map(access_type, ebpf::MM_INPUT_START + 16, 49);
+            assert_error!(r, "AccessViolation");
+            // The sum of offset and length overflows.
+            let r = m.map(access_type, ebpf::MM_INPUT_START + 16, u64::MAX - 15);
+            assert_error!(r, "AccessViolation");
+            let r = m.map(access_type, ebpf::MM_INPUT_START + 16, u64::MAX);
+            assert_error!(r, "AccessViolation");
+        }
     }
 
     #[test]
