@@ -329,6 +329,19 @@ pub fn create_memory_mapping<'a, C: ContextObject>(
         MemoryRegion::new(&raw mut *heap.as_slice_mut(), ebpf::MM_HEAP_START),
     ];
     regions.extend(additional_regions);
+    let slot_bits = config.aligned_region_size.trailing_zeros();
+    let mut used = vec![false; sbpf_version.aligned_memory_regions()];
+    for region in &regions {
+        let slot = region.vm_addr_range().start.wrapping_shr(slot_bits);
+        if slot < used.len() as u64 {
+            used[slot as usize] = true;
+        }
+    }
+    for (slot, _) in used.iter().enumerate().filter(|(_, used)| !**used) {
+        regions.push(MemoryRegion::new_empty(
+            (slot as u64).wrapping_shl(slot_bits),
+        ));
+    }
 
     unsafe { MemoryMapping::from_regions(regions, config, sbpf_version) }
 }

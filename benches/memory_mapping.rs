@@ -55,10 +55,7 @@ macro_rules! bench_randomized_access_with_0001_entry {
         fn $name(c: &mut Criterion) {
             let content = vec![0; 1024 * 2];
             let memory_regions = vec![MemoryRegion::new(&raw const content[..], 0x100000000)];
-            let config = Config {
-                aligned_memory_mapping: $aligned_memory_mapping,
-                ..Config::default()
-            };
+            let config = Config::default();
             let memory_mapping =
                 unsafe { MemoryMapping::from_regions(memory_regions, &config, SBPFVersion::V3) }
                     .unwrap();
@@ -94,10 +91,7 @@ macro_rules! bench_randomized_access_with_n_entries {
         fn $name(c: &mut Criterion) {
             let mut prng = new_prng!();
             let (memory_regions, end_address) = generate_memory_regions($n, false, Some(&mut prng));
-            let config = Config {
-                aligned_memory_mapping: $aligned_memory_mapping,
-                ..Config::default()
-            };
+            let config = Config::default();
             let memory_mapping =
                 unsafe { MemoryMapping::from_regions(memory_regions, &config, SBPFVersion::V3) }
                     .unwrap();
@@ -200,10 +194,7 @@ macro_rules! bench_mapping_with_n_entries {
     (do_bench, $name:ident, $aligned_memory_mapping:expr, $n:expr) => {
         fn $name(c: &mut Criterion) {
             let (memory_regions, _end_address) = generate_memory_regions($n, false, None);
-            let config = Config {
-                aligned_memory_mapping: $aligned_memory_mapping,
-                ..Config::default()
-            };
+            let config = Config::default();
             let memory_mapping =
                 unsafe { MemoryMapping::from_regions(memory_regions, &config, SBPFVersion::V3) }
                     .unwrap();
@@ -260,10 +251,7 @@ fn do_bench_mapping_operation(c: &mut Criterion, name: &str, op: MemoryOperation
     let vm_addr = 0x100000000;
     let mut mem1 = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
     let mut mem2 = [0x22; 1];
-    let config = Config {
-        aligned_memory_mapping: false,
-        ..Config::default()
-    };
+    let config = Config::default();
     let mut memory_mapping = unsafe {
         MemoryMapping::from_regions(
             vec![
