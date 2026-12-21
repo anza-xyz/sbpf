@@ -6,7 +6,7 @@ use crate::codegen::host;
 use crate::codegen::{finish_execution, initial_meter};
 use crate::ebpf;
 use crate::elf::Executable;
-use crate::memory_region::MappingHeader;
+use crate::memory_region::{MappingHeader, MemoryRegion};
 use crate::program::{JitProgram, SBPFVersion};
 use crate::vm::{Config, ContextObject, EbpfVm};
 use dynasmrt::{DynasmApi, DynasmLabelApi};
@@ -67,13 +67,24 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         k: stack_check_k,
         switch: stack_check_switch,
     } = fast_stack_access(vm, config, version);
-    let memory = std::ptr::from_mut(vm.context().active_mapping()).cast();
+    let mapping = vm.context().active_mapping();
+    // The memory supports find the aligned region of an address by its upper 32 bits.
+    assert_eq!(
+        mapping.header.virtual_address_bits as usize,
+        ebpf::VIRTUAL_ADDRESS_BITS,
+        "parrot requires aligned regions of `ebpf::MM_REGION_SIZE`"
+    );
+    let memory: *mut MappingHeader = std::ptr::from_mut(mapping).cast();
     vm.memory_mapping = memory;
+    let memory_regions = memory
+        .cast::<u8>()
+        .wrapping_add(MappingHeader::LAYOUT.size())
+        .cast();
     let mut frame = Frame {
         translate_load: host::translate_load::<C> as *const u8,
         translate_store: host::translate_store::<C> as *const u8,
         vm: std::ptr::from_mut(vm).cast(),
-        memory,
+        memory_regions,
         exit: std::ptr::null(),
         next_insn: bpf
             .as_ptr()
@@ -323,11 +334,12 @@ pub(super) struct Frame {
     pub(super) stack_check_switch: u64,
     /// The [`EbpfVm`].
     pub(super) vm: *mut u8,
-    /// An inline copy of [`EbpfVm::memory_mapping`].
+    /// The regions of [`EbpfVm::memory_mapping`], which its header precedes by
+    /// [`MappingHeader::LAYOUT`].
     ///
     /// This allows memory operations reference this field directly without having to suffer a
     /// dependent-load through the `vm` field.
-    pub(super) memory: *mut MappingHeader,
+    pub(super) memory_regions: *mut MemoryRegion,
     /// Where `terminate` jumps to. Set up by [`SupportingCode::entry_point`].
     pub(super) exit: *const u8,
     /// The address of the instruction following the target of the call (or the call just executed)
