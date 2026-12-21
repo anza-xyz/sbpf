@@ -144,9 +144,9 @@ use supporting_code::SupportingCode;
 /// Declare a function or a function pointer type with the ABI of the host functions that the
 /// generated code calls.
 macro_rules! host_abi {
-    (fn ($($args:tt)*) -> $ret:ty) => { extern "sysv64" fn($($args)*) -> $ret };
+    (fn ($($args:tt)*) -> $ret:ty) => { unsafe extern "sysv64" fn($($args)*) -> $ret };
     ($(#[$attr:meta])* $vis:vis fn $($rest:tt)*) => {
-        $(#[$attr])* $vis extern "sysv64" fn $($rest)*
+        $(#[$attr])* #[target_feature(enable = "bmi2")] $vis extern "sysv64" fn $($rest)*
     };
 }
 pub(super) use host_abi;
