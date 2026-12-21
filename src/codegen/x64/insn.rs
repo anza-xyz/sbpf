@@ -355,32 +355,32 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
         ebpf::ARSH32_REG => x64asm!(out; sarx Rd(dst), Rd(dst), Rd(src)),
         ebpf::LSH64_IMM => x64asm!(out
             ;; const { assert!(RTEMP == RCX) }
-            ; mov cl, BYTE REL32_IMM
+            ; mov WTEMP, DWORD REL32_IMM
             ; shl Rq(dst), cl
         ),
         ebpf::LSH32_IMM => x64asm!(out
             ;; const { assert!(RTEMP == RCX) }
-            ; mov cl, BYTE REL32_IMM
+            ; mov WTEMP, DWORD REL32_IMM
             ; shl Rd(dst), cl
         ),
         ebpf::RSH64_IMM => x64asm!(out
             ;; const { assert!(RTEMP == RCX) }
-            ; mov cl, BYTE REL32_IMM
+            ; mov WTEMP, DWORD REL32_IMM
             ; shr Rq(dst), cl
         ),
         ebpf::RSH32_IMM => x64asm!(out
             ;; const { assert!(RTEMP == RCX) }
-            ; mov cl, BYTE REL32_IMM
+            ; mov WTEMP, DWORD REL32_IMM
             ; shr Rd(dst), cl
         ),
         ebpf::ARSH64_IMM => x64asm!(out
             ;; const { assert!(RTEMP == RCX) }
-            ; mov cl, BYTE REL32_IMM
+            ; mov WTEMP, DWORD REL32_IMM
             ; sar Rq(dst), cl
         ),
         ebpf::ARSH32_IMM => x64asm!(out
             ;; const { assert!(RTEMP == RCX) }
-            ; mov cl, BYTE REL32_IMM
+            ; mov WTEMP, DWORD REL32_IMM
             ; sar Rd(dst), cl
         ),
         ebpf::BE => x64asm!(out
