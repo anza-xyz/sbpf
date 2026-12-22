@@ -27,6 +27,8 @@ pub(in crate::codegen) enum TemplateRelocationKind {
     TakenBranch,
     /// `jmp ->sig_invalid_insn`.
     SigInvalidInsn,
+    /// `jz ->sig_divide_by_zero`.
+    SigDivideByZero,
     /// `jmp ->sig_meter_exceeded`.
     SigMeterExceeded,
 }
@@ -48,6 +50,7 @@ impl TemplateRelocationKind {
             "template_taken_branch" => Self::TakenBranch,
             _ => match IslandEntry::of_global(name) {
                 Some(IslandEntry::SigInvalidInsn) => Self::SigInvalidInsn,
+                Some(IslandEntry::SigDivideByZero) => Self::SigDivideByZero,
                 Some(IslandEntry::SigMeterExceeded) => Self::SigMeterExceeded,
                 Some(IslandEntry::InvalidCallTarget) | None => {
                     panic!("global reference to an unknown symbol {}", name)
@@ -75,6 +78,7 @@ impl TemplateRelocation {
         let relative = match kind {
             TemplateRelocationKind::TakenBranch
             | TemplateRelocationKind::SigInvalidInsn
+            | TemplateRelocationKind::SigDivideByZero
             | TemplateRelocationKind::SigMeterExceeded => true,
             TemplateRelocationKind::InsnOffset => false,
         };
@@ -138,6 +142,10 @@ impl TemplateRelocation {
             }
             TemplateRelocationKind::SigInvalidInsn => {
                 (at.island[IslandEntry::SigInvalidInsn as usize] as i64)
+                    .wrapping_sub(at.position as i64)
+            }
+            TemplateRelocationKind::SigDivideByZero => {
+                (at.island[IslandEntry::SigDivideByZero as usize] as i64)
                     .wrapping_sub(at.position as i64)
             }
             TemplateRelocationKind::SigMeterExceeded => {
