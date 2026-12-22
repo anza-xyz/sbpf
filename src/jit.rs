@@ -161,7 +161,8 @@ const ANCHOR_INTERNAL_FUNCTION_CALL_REG: usize = 14;
 const ANCHOR_FIRST_ATTEMPT_SUCCESS: usize = 15;
 const ANCHOR_TRANSLATE_MEMORY_UNALIGNED_FALLBACK: usize = 16;
 const ANCHOR_TRANSLATE_MEMORY_ADDRESS: usize = 24;
-const ANCHOR_COUNT: usize = 36; // Update me when adding or removing anchors
+const ANCHOR_CALL_IMM_UNSUPPORTED_INSTRUCTION: usize = 36;
+const ANCHOR_COUNT: usize = 37; // Update me when adding or removing anchors
 
 /// Mapping of guest to host registers
 pub const REGISTER_MAP: [X86Register; 11] = [
@@ -774,7 +775,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
                     }
                     if !resolved {
                         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
-                        self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_CALL_UNSUPPORTED_INSTRUCTION, 5)));
+                        self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_CALL_IMM_UNSUPPORTED_INSTRUCTION, 5)));
                     }
                 },
                 ebpf::CALL_REG  => {
@@ -1505,6 +1506,8 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         self.set_anchor(ANCHOR_CALL_UNSUPPORTED_INSTRUCTION);
         #[cfg(feature = "tracer")]
         self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_TRACE, 5)));
+        // An unresolved CALL_IMM was already traced at the instruction entry.
+        self.set_anchor(ANCHOR_CALL_IMM_UNSUPPORTED_INSTRUCTION);
         self.emit_set_exception_kind(EbpfError::UnsupportedInstruction);
         self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_THROW_EXCEPTION, 5)));
 
