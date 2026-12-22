@@ -110,7 +110,7 @@ unsafe impl<T: VmExposableMut, const N: usize> HostMemoryObject for *mut [T; N] 
 pub enum HostBuffer {
     /// The `MemoryRegion` is read-only.
     Immutable(*const [u8]),
-    /// The `MemoryRegion` is writable (`AccessType::Store` is permitted.)
+    /// The `MemoryRegion` is mutable (`AccessType::Store` is permitted.)
     Mutable(*mut [u8]),
 }
 
@@ -227,23 +227,18 @@ unsafe impl HostMemoryObject for HostBuffer {
 #[derive(Eq, PartialEq, Clone)]
 #[repr(C)]
 pub struct MemoryRegion {
-    host: HostBuffer,
+    /// The start of the host buffer, see [`Self::host_buffer`].
+    pub(crate) host_addr: *mut u8,
+    /// The length of the host buffer.
+    pub(crate) len: u64,
+    /// Same as `len` if the region is mutable, and 0 otherwise.
+    ///
+    /// This allows a single-comparison check for the codegen of a store instruction.
+    pub(crate) mutable_len: u64,
     /// start virtual address
-    vm_addr: u64,
+    pub(crate) vm_addr: u64,
     /// User defined payload for [`ContextObject::handle_access_violation`]
     pub access_violation_handler_payload: Option<u16>,
-}
-
-/// Offsets of fields inside [MemoryRegion]
-pub enum MemoryRegionField {
-    /// MemoryRegion::host.mutable()
-    WritableFlag = mem::offset_of!(MemoryRegion, host) as isize,
-    /// MemoryRegion::host.ptr()
-    HostAddress = 8 + mem::offset_of!(MemoryRegion, host) as isize,
-    /// MemoryRegion::host.len()
-    Length = 16 + mem::offset_of!(MemoryRegion, host) as isize,
-    /// MemoryRegion::vm_addr
-    VmAddress = mem::offset_of!(MemoryRegion, vm_addr) as isize,
 }
 
 impl MemoryRegion {
@@ -251,11 +246,23 @@ impl MemoryRegion {
     ///
     /// This region will be made available in the guest at `vm_addr`.
     fn new_internal(host: HostBuffer, vm_addr: u64) -> Self {
-        MemoryRegion {
-            host,
+        let mut region = MemoryRegion {
+            host_addr: ptr::null_mut(),
+            len: 0,
+            mutable_len: 0,
             vm_addr,
             access_violation_handler_payload: None,
-        }
+        };
+        region.set_host_buffer(host);
+        region
+    }
+
+    /// Set the fields that describe the host memory, see [`Self::host_buffer`].
+    fn set_host_buffer(&mut self, host: HostBuffer) {
+        let len = host.len() as u64;
+        self.host_addr = host.ptr().cast::<u8>().cast_mut();
+        self.len = len;
+        self.mutable_len = if host.is_mutable() { len } else { 0 };
     }
 
     /// Creates a new, empty `MemoryRegion`.
@@ -283,7 +290,7 @@ impl MemoryRegion {
     /// must adhere to all the same contracts as the `MemoryRegion`s used for
     /// [`MemoryMapping::replace_region`].
     pub unsafe fn redirect<HO: HostMemoryObject>(&mut self, host: HO) {
-        self.host = host.host();
+        self.set_host_buffer(host.host());
     }
 
     /// Ensure that this memory region is immutable.
@@ -297,9 +304,9 @@ impl MemoryRegion {
             // the condition must already have been satisfied at the time this function was called
             // and thus remains satisfied.
             //
-            // Contract from `MemoryRegion::redirect`: For `MemoryRegions` marked writable...
+            // Contract from `MemoryRegion::redirect`: For `MemoryRegions` marked mutable...
             //
-            // Evidence: Memory region is no longer writable.
+            // Evidence: Memory region is no longer mutable.
             self.redirect(self.host_buffer().immutable());
         }
     }
@@ -309,29 +316,51 @@ impl MemoryRegion {
         self.vm_addr..self.vm_addr.saturating_add(self.len() as u64)
     }
 
+    /// Whether stores to the region are allowed.
+    fn is_mutable(&self) -> bool {
+        debug_assert!(self.mutable_len == self.len || self.mutable_len == 0);
+        self.mutable_len != 0
+    }
+
     /// Return the raw slice to the host memory that this memory region points at.
     ///
     /// This can be used to construct a new memory region.
     pub fn host_buffer(&self) -> HostBuffer {
-        self.host
+        let host = ptr::slice_from_raw_parts_mut(self.host_addr, self.len as usize);
+        if self.is_mutable() {
+            HostBuffer::Mutable(host)
+        } else {
+            HostBuffer::Immutable(host.cast_const())
+        }
     }
 
     /// Length of this memory region in bytes.
     pub fn len(&self) -> usize {
-        self.host.len()
+        self.len as usize
     }
 
     /// Is the length of this memory region 0 bytes?
     pub fn is_empty(&self) -> bool {
-        self.host.is_empty()
+        self.len == 0
     }
 
     /// Convert a virtual machine address into a host slice.
     ///
     /// The returned slice will have exactly `len` bytes. If the provided `vm_addr` does not
-    /// correlate to a valid subslice of this region, a `None` will be returned.
+    /// correlate to a valid subslice of this region for `access_type`, a `None` will be returned.
+    /// Stores are within `mutable_len`, which is 0 if the region is not mutable.
     #[inline]
-    pub(crate) fn vm_to_host_buffer(&self, vm_addr: u64, len: u64) -> Option<HostBuffer> {
+    pub(crate) fn vm_to_host_buffer(
+        &self,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) -> Option<HostBuffer> {
+        let bound = match access_type {
+            AccessType::Load => self.len,
+            AccessType::Store => self.mutable_len,
+        };
+        debug_assert!(bound <= self.len);
         // This can happen if a region starts at an offset from the base region
         // address, as `AlignedMemoryMapping::find_region` selects a region by
         // the upper bits of `vm_addr` alone.
@@ -342,17 +371,19 @@ impl MemoryRegion {
         let begin_offset = vm_addr.saturating_sub(self.vm_addr);
         // On 64-bit hosts, the byte bound also proves that adding one cannot overflow.
         if cfg!(target_pointer_width = "64") && len == 1 {
-            return if begin_offset < self.host.len() as u64 {
-                self.host
+            return if begin_offset < bound {
+                self.host_buffer()
                     .get(begin_offset as usize..begin_offset.saturating_add(1) as usize)
             } else {
                 None
             };
         }
-        if let Some(end_offset) = begin_offset.checked_add(len) {
-            return self.host.get(begin_offset as usize..end_offset as usize);
+        match begin_offset.checked_add(len) {
+            Some(end_offset) if end_offset <= bound => self
+                .host_buffer()
+                .get(begin_offset as usize..end_offset as usize),
+            _ => None,
         }
-        None
     }
 
     /// The aligned region slot for the last mapped address of this region.
@@ -367,19 +398,17 @@ impl MemoryRegion {
 impl fmt::Debug for MemoryRegion {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let vm_addr = self.vm_addr_range();
-        let (host_addr, len, writable) = match self.host {
-            HostBuffer::Immutable(p) => (p.addr() as u64, p.len() as u64, false),
-            HostBuffer::Mutable(p) => (p.addr() as u64, p.len() as u64, true),
-        };
+        let (host_addr, len) = (self.host_addr.addr() as u64, self.len);
+        let mutable = self.is_mutable();
         write!(
             f,
-            "host_addr: {:#x?}-{:#x?}, vm_addr: {:#x?}-{:#x?}, len: {}, writable: {}, payload {:?}",
+            "host_addr: {:#x?}-{:#x?}, vm_addr: {:#x?}-{:#x?}, len: {}, mutable: {}, payload {:?}",
             host_addr,
             host_addr.saturating_add(len),
             vm_addr.start,
             vm_addr.end,
             len,
-            writable,
+            mutable,
             self.access_violation_handler_payload,
         )
     }
@@ -611,19 +640,18 @@ impl MemoryMapping {
         vm_addr: u64,
         len: u64,
     ) -> Option<*mut u8> {
-        let host = match region.host_buffer() {
-            HostBuffer::Immutable(host) if access_type == AccessType::Load => host as *mut [u8],
-            HostBuffer::Immutable(_) => return None,
-            HostBuffer::Mutable(host) => host,
+        let bound = match access_type {
+            AccessType::Load => region.len,
+            AccessType::Store => region.mutable_len,
         };
         let slot_mask = self.header.slot_size().wrapping_sub(1);
         debug_assert_eq!(region.vm_addr, vm_addr & !slot_mask);
         let offset = vm_addr & slot_mask;
-        if offset.wrapping_add(len) > host.len() as u64 {
+        if offset.wrapping_add(len) > bound {
             return None;
         }
         // SAFETY: `offset + len` is within the host buffer.
-        Some(unsafe { host.cast::<u8>().add(offset as usize) })
+        Some(unsafe { region.host_addr.add(offset as usize) })
     }
 
     /// The host buffer for an access to the unaligned `region`, if it is allowed.
@@ -634,11 +662,7 @@ impl MemoryMapping {
         vm_addr: u64,
         len: u64,
     ) -> Option<HostBuffer> {
-        if region.host_buffer().is_mutable() || access_type != AccessType::Store {
-            region.vm_to_host_buffer(vm_addr, len)
-        } else {
-            None
-        }
+        region.vm_to_host_buffer(access_type, vm_addr, len)
     }
 
     /// Loads `size_of::<T>()` bytes at the given guest address without invoking the
@@ -857,7 +881,7 @@ impl MemoryMapping {
     /// The memory pointed to by the [`MemoryRegion`]s must point to a valid object live for the
     /// duration of this `MemoryMapping`.
     ///
-    /// For `MemoryRegion`s marked writable, the memory pointed to by the memory region must accept
+    /// For `MemoryRegion`s marked mutable, the memory pointed to by the memory region must accept
     /// arbitrary bytes being overwritten without it resulting in unsoundness (due to e.g. broken
     /// internal type invariants.)
     ///
@@ -1026,13 +1050,11 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
     }
     context_object.handle_access_violation(&mut region, max_len, access_type, vm_addr, len);
     let memory_mapping = context_object.active_mapping();
-    if region.host_buffer().is_mutable() || access_type != AccessType::Store {
-        if let Some(host_buffer) = region.vm_to_host_buffer(vm_addr, len) {
-            if let Err(err) = unsafe { memory_mapping.replace_region(region_index, region) } {
-                return StableResult::Err(err);
-            }
-            return StableResult::Ok(host_buffer);
+    if let Some(host_buffer) = region.vm_to_host_buffer(access_type, vm_addr, len) {
+        if let Err(err) = unsafe { memory_mapping.replace_region(region_index, region) } {
+            return StableResult::Err(err);
         }
+        return StableResult::Ok(host_buffer);
     }
     // The handler did not change the region in the mapping, so the original one still applies.
     StableResult::Err(memory_mapping.generate_access_violation(access_type, vm_addr, len))
@@ -1208,30 +1230,50 @@ mod test {
         let mem = [0u8; 8];
         let region = MemoryRegion::new(&raw const mem[..], 0);
         assert_eq!(
-            region.vm_to_host_buffer(0, 1),
+            region.vm_to_host_buffer(AccessType::Load, 0, 1),
             Some(HostBuffer::Immutable(&raw const mem[..1]))
         );
         assert_eq!(
-            region.vm_to_host_buffer(7, 1),
+            region.vm_to_host_buffer(AccessType::Load, 7, 1),
             Some(HostBuffer::Immutable(&raw const mem[7..]))
         );
-        assert_eq!(region.vm_to_host_buffer(8, 1), None);
-        assert!(region.vm_to_host_buffer(8, 0).unwrap().is_empty());
-        assert_eq!(region.vm_to_host_buffer(7, 2), None);
-        assert_eq!(region.vm_to_host_buffer(u64::MAX, 1), None);
-        assert_eq!(region.vm_to_host_buffer(u64::MAX - 1, 1), None);
-        assert_eq!(region.vm_to_host_buffer(1, u64::MAX), None);
+        assert_eq!(region.vm_to_host_buffer(AccessType::Load, 8, 1), None);
+        assert!(region
+            .vm_to_host_buffer(AccessType::Load, 8, 0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(region.vm_to_host_buffer(AccessType::Load, 7, 2), None);
+        assert_eq!(
+            region.vm_to_host_buffer(AccessType::Load, u64::MAX, 1),
+            None
+        );
+        assert_eq!(
+            region.vm_to_host_buffer(AccessType::Load, u64::MAX - 1, 1),
+            None
+        );
+        assert_eq!(
+            region.vm_to_host_buffer(AccessType::Load, 1, u64::MAX),
+            None
+        );
 
         let empty = MemoryRegion::new_empty(0);
-        assert_eq!(empty.vm_to_host_buffer(0, 1), None);
-        assert!(empty.vm_to_host_buffer(0, 0).unwrap().is_empty());
+        assert_eq!(empty.vm_to_host_buffer(AccessType::Load, 0, 1), None);
+        assert!(empty
+            .vm_to_host_buffer(AccessType::Load, 0, 0)
+            .unwrap()
+            .is_empty());
+
+        assert!(!empty.host_buffer().is_mutable());
 
         let region = MemoryRegion::new(&raw const mem[..], u64::MAX - 7);
         assert_eq!(
-            region.vm_to_host_buffer(u64::MAX, 1),
+            region.vm_to_host_buffer(AccessType::Load, u64::MAX, 1),
             Some(HostBuffer::Immutable(&raw const mem[7..]))
         );
-        assert_eq!(region.vm_to_host_buffer(u64::MAX - 8, 1), None);
+        assert_eq!(
+            region.vm_to_host_buffer(AccessType::Load, u64::MAX - 8, 1),
+            None
+        );
     }
 
     #[test]
@@ -1331,22 +1373,16 @@ mod test {
             .unwrap()
             .1
             .is_empty());
-        assert_eq!(
-            HostBuffer::Mutable(&raw mut mem1[..]),
-            m.find_region(ebpf::MM_INPUT_START).unwrap().1.host,
-        );
-        assert_eq!(
-            HostBuffer::Mutable(&raw mut mem1[..]),
-            m.find_region(ebpf::MM_INPUT_START + 3).unwrap().1.host,
-        );
-        assert_eq!(
-            HostBuffer::Immutable(&raw const mem2[..]),
-            m.find_region(ebpf::MM_INPUT_START + 4).unwrap().1.host,
-        );
-        assert_eq!(
-            HostBuffer::Immutable(&raw const mem2[..]),
-            m.find_region(ebpf::MM_INPUT_START + 7).unwrap().1.host,
-        );
+        let mem1_host = HostBuffer::Mutable(&raw mut mem1[..]);
+        let (_, region) = m.find_region(ebpf::MM_INPUT_START).unwrap();
+        assert_eq!(mem1_host, region.host_buffer());
+        let (_, region) = m.find_region(ebpf::MM_INPUT_START + 3).unwrap();
+        assert_eq!(mem1_host, region.host_buffer());
+        let mem2_host = HostBuffer::Immutable(&raw const mem2[..]);
+        let (_, region) = m.find_region(ebpf::MM_INPUT_START + 4).unwrap();
+        assert_eq!(mem2_host, region.host_buffer());
+        let (_, region) = m.find_region(ebpf::MM_INPUT_START + 7).unwrap();
+        assert_eq!(mem2_host, region.host_buffer());
         assert!(m.find_region(ebpf::MM_INPUT_START + 8).is_some());
     }
 
@@ -1363,23 +1399,17 @@ mod test {
         ];
         let m = unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V4).unwrap() };
         assert_eq!(m.find_region(ebpf::MM_REGION_SIZE - 1).unwrap().1.len(), 0);
-        assert_eq!(
-            HostBuffer::Mutable(&raw mut mem1[..]),
-            m.find_region(ebpf::MM_REGION_SIZE).unwrap().1.host,
-        );
-        assert_eq!(
-            HostBuffer::Mutable(&raw mut mem1[..]),
-            m.find_region(ebpf::MM_REGION_SIZE + 3).unwrap().1.host,
-        );
+        let mem1_host = HostBuffer::Mutable(&raw mut mem1[..]);
+        let (_, region) = m.find_region(ebpf::MM_REGION_SIZE).unwrap();
+        assert_eq!(mem1_host, region.host_buffer());
+        let (_, region) = m.find_region(ebpf::MM_REGION_SIZE + 3).unwrap();
+        assert_eq!(mem1_host, region.host_buffer());
         assert!(m.find_region(ebpf::MM_REGION_SIZE + 4).is_some());
-        assert_eq!(
-            HostBuffer::Immutable(&raw const mem2[..]),
-            m.find_region(ebpf::MM_REGION_SIZE * 2).unwrap().1.host,
-        );
-        assert_eq!(
-            HostBuffer::Immutable(&raw const mem2[..]),
-            m.find_region(ebpf::MM_REGION_SIZE * 2 + 3).unwrap().1.host,
-        );
+        let mem2_host = HostBuffer::Immutable(&raw const mem2[..]);
+        let (_, region) = m.find_region(ebpf::MM_REGION_SIZE * 2).unwrap();
+        assert_eq!(mem2_host, region.host_buffer());
+        let (_, region) = m.find_region(ebpf::MM_REGION_SIZE * 2 + 3).unwrap();
+        assert_eq!(mem2_host, region.host_buffer());
         assert!(m.find_region(ebpf::MM_REGION_SIZE * 3 + 4).is_none());
     }
 
@@ -1600,14 +1630,12 @@ mod test {
             assert_eq!(mapping.get_regions().len(), 3);
             assert_eq!(mapping.get_regions()[1].vm_addr, region_size);
             assert_eq!(mapping.get_regions()[1].len(), 0);
-            assert_eq!(
-                HostBuffer::Mutable(&raw mut mem1[..]),
-                mapping.get_regions()[0].host,
-            );
-            assert_eq!(
-                HostBuffer::Immutable(&raw const mem2[..]),
-                mapping.get_regions()[2].host,
-            );
+            let mem1_host = HostBuffer::Mutable(&raw mut mem1[..]);
+            let region = &mapping.get_regions()[0];
+            assert_eq!(mem1_host, region.host_buffer());
+            let mem2_host = HostBuffer::Immutable(&raw const mem2[..]);
+            let region = &mapping.get_regions()[2];
+            assert_eq!(mem2_host, region.host_buffer());
 
             let regions = vec![
                 MemoryRegion::new(&raw mut mem1[..], 0),
@@ -1637,26 +1665,20 @@ mod test {
             let mapping =
                 unsafe { MemoryMapping::from_regions(regions, &config, SBPFVersion::V4) }.unwrap();
             // slot 0
-            assert_eq!(
-                HostBuffer::Immutable(&raw const mem1[..]),
-                mapping.find_region(0).unwrap().1.host,
-            );
-            assert_eq!(
-                HostBuffer::Immutable(&raw const mem1[..]),
-                mapping.find_region(region_size - 1).unwrap().1.host,
-            );
+            let mem1_host = HostBuffer::Immutable(&raw const mem1[..]);
+            let (_, region) = mapping.find_region(0).unwrap();
+            assert_eq!(mem1_host, region.host_buffer());
+            let (_, region) = mapping.find_region(region_size - 1).unwrap();
+            assert_eq!(mem1_host, region.host_buffer());
             // slot 1 is the empty region inserted by initialize()
             assert_eq!(mapping.find_region(region_size).unwrap().0, 1);
             assert_eq!(mapping.find_region(region_size * 2 - 1).unwrap().1.len(), 0);
             // slot 2
-            assert_eq!(
-                HostBuffer::Immutable(&raw const mem2[..]),
-                mapping.find_region(region_size * 2).unwrap().1.host,
-            );
-            assert_eq!(
-                HostBuffer::Immutable(&raw const mem2[..]),
-                mapping.find_region(region_size * 3 - 1).unwrap().1.host,
-            );
+            let mem2_host = HostBuffer::Immutable(&raw const mem2[..]);
+            let (_, region) = mapping.find_region(region_size * 2).unwrap();
+            assert_eq!(mem2_host, region.host_buffer());
+            let (_, region) = mapping.find_region(region_size * 3 - 1).unwrap();
+            assert_eq!(mem2_host, region.host_buffer());
             // beyond the last region
             assert!(mapping.find_region(region_size * 3).is_none());
         }
@@ -1696,10 +1718,9 @@ mod test {
             // a valid replacement within slot 2
             let region = MemoryRegion::new(&raw const mem3[..], region_size * 2);
             unsafe { mapping.replace_region(2, region).unwrap() };
-            assert_eq!(
-                HostBuffer::Immutable(&raw const mem3[..]),
-                mapping.find_region(region_size * 2).unwrap().1.host,
-            );
+            let mem3_host = HostBuffer::Immutable(&raw const mem3[..]);
+            let (_, region) = mapping.find_region(region_size * 2).unwrap();
+            assert_eq!(mem3_host, region.host_buffer());
         }
     }
 
