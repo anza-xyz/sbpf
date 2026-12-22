@@ -1,6 +1,6 @@
-//! Code shared by the JIT and the interpreters of all SBPF versions, generated once into its own
-//! executable memory below 2 GiB, so that it can be called with a more concise instruction
-//! sequence.
+//! Code shared by the JIT and the interpreter of an SBPF version, generated once for each version
+//! into its own executable memory below 2 GiB, so that it can be called with a more concise
+//! instruction sequence.
 
 use super::*;
 use crate::codegen::generate::InterpreterGenerator;
@@ -10,6 +10,7 @@ use crate::codegen::{
     SIG_DIVIDE_OVERFLOW, SIG_INVALID_INSN, SIG_PROGRAM_RESULT,
 };
 use crate::memory_management::{Mapping, ReadExecute};
+use crate::program::SBPFVersion;
 use dynasmrt::x64::X64Relocation;
 use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler};
 use std::sync::LazyLock;
@@ -19,20 +20,16 @@ use std::sync::LazyLock;
 /// All routines expect `RTEMP` to contain the address of the next BPF instruction (cf.
 /// `load_next_insn_addr`.)
 pub(in crate::codegen) struct SupportingCode {
-    /// `CALL_IMM` SBPFv3 onwards.
+    /// `CALL_IMM`, except for the syscalls of the versions with `static_syscalls`.
     pub(super) call_imm: u32,
-    /// `CALL_REG` of the versions that have the register of the target in the instruction (SBPFv2
-    /// and v3 onwards). One helper for each register containing the callee.
+    /// `CALL_REG`. One helper for each register containing the callee. They are all the same for
+    /// SBPFv0 and v1, which have the register in the immediate.
     pub(super) callx: [u32; Reg::COUNT],
-    /// Syscall trampoline.
-    pub(super) syscall: u32,
+    /// Syscall trampoline of the versions with `static_syscalls`.
+    pub(super) syscall: Option<u32>,
     /// Append registers and the pc at `RTEMP` to `vm.register_trace`.
     #[cfg(feature = "tracer")]
     pub(super) trace: u32,
-    /// SBPFv0, v1 and v2 `CALL_IMM`.
-    pub(super) v0v1v2_call_imm: u32,
-    /// SBPFv0 and v1 `CALL_REG`.
-    pub(super) v0v1_callx: u32,
     /// The entrypoint to set up the machine state VM execution expects.
     pub(super) entry_point: u32,
     pub(super) divide: DivideHelpers,
@@ -50,30 +47,38 @@ pub(super) use memory::MemoryHelpers;
 
 pub(super) type Asm = VecAssembler<X64Relocation>;
 
-static SUPPORTING_CODE: LazyLock<SupportingCode> = LazyLock::new(SupportingCode::generate);
+static SUPPORTING_CODE: [LazyLock<SupportingCode>; 5] = [
+    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V0)),
+    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V1)),
+    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V2)),
+    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V3)),
+    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V4)),
+];
 
 impl SupportingCode {
     /// How much memory we need for the supports. Increase as needed.
     const LEN: usize = 256 * 1024;
 
-    pub(in crate::codegen) fn get() -> &'static SupportingCode {
-        &SUPPORTING_CODE
+    /// The supporting code for the SBPF `version`.
+    pub(in crate::codegen) fn get(version: SBPFVersion) -> &'static SupportingCode {
+        &SUPPORTING_CODE[version as usize]
     }
 
-    fn generate() -> SupportingCode {
+    fn generate(version: SBPFVersion) -> SupportingCode {
         let mut mapping = Mapping::sub2g(Self::LEN);
         let base = u32::try_from(mapping.as_ptr() as usize).unwrap();
         let mut out = Asm::new(usize::try_from(base).unwrap());
         Self::signals(&mut out);
-        let call_imm = Self::call_imm(&mut out, base);
-        let v0v1v2_call_imm = Self::v0v1v2_call_imm(&mut out, base);
-        let (v0v1_callx, callx) = Self::callx(&mut out, base);
+        let call_imm = Self::call_imm(&mut out, base, version);
+        let callx = Self::callx(&mut out, base, version);
         let memory = MemoryHelpers::generate(&mut out, base);
-        let syscall = Self::syscall(&mut out, base);
+        let syscall = version
+            .static_syscalls()
+            .then(|| Self::syscall(&mut out, base, version));
         #[cfg(feature = "tracer")]
         let trace = Self::trace(&mut out, base);
         let entry_point = entry::entry_point(&mut out, base);
-        let divide = DivideHelpers::generate(&mut out, base);
+        let divide = DivideHelpers::generate(&mut out, base, version);
         let code = out
             .finalize()
             .expect("failed to resolve the supporting code");
@@ -84,8 +89,6 @@ impl SupportingCode {
         Self {
             call_imm,
             callx,
-            v0v1v2_call_imm,
-            v0v1_callx,
             syscall,
             #[cfg(feature = "tracer")]
             trace,
@@ -309,67 +312,4 @@ fn debug_assert_bpf_call_stack_alignment(out: &mut Asm) {
         ; int3
         ; =>aligned
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::codegen::generate::{interpreter_step, jit_templates, TemplateOpcode};
-    use crate::program::SBPFVersion;
-
-    fn contains_address(code: &[u8], address: u32) -> bool {
-        // `mov eax, imm32`, see `invoke_support`.
-        let mov = [&[0xb8][..], &address.to_le_bytes()].concat();
-        code.windows(mov.len()).any(|window| window == mov)
-    }
-
-    fn template_opcode(op: u8, dst: u8, src: u8) -> TemplateOpcode {
-        TemplateOpcode(op as u16 | (dst as u16) << 8 | (src as u16) << 12)
-    }
-
-    #[test]
-    fn shared_by_all_versions() {
-        let supports = SupportingCode::get();
-        // `DIV64_REG` is not an instruction where `enable_pqr = true`. There `UDIV64_REG` is the
-        // same division.
-        let divide = |version: SBPFVersion| {
-            let op = if version.enable_pqr() {
-                ebpf::UDIV64_REG
-            } else {
-                ebpf::DIV64_REG
-            };
-            template_opcode(op, 1, 2)
-        };
-        let call_imm = template_opcode(ebpf::CALL_IMM, 0, 0);
-        let divide_helper = supports
-            .divide
-            .get_unsigned(DivOp::Div, Width::W64, Reg(1), Reg(2));
-        for (version, call_imm_helper) in [
-            (SBPFVersion::V0, supports.v0v1v2_call_imm),
-            (SBPFVersion::V1, supports.v0v1v2_call_imm),
-            (SBPFVersion::V2, supports.v0v1v2_call_imm),
-            (SBPFVersion::V3, supports.syscall),
-            (SBPFVersion::V4, supports.syscall),
-        ] {
-            let divide = divide(version);
-            let templates = jit_templates(version);
-            let template = |opcode: TemplateOpcode| {
-                let len = templates.insn_layout(opcode).len();
-                &templates.code[opcode.index()][..len]
-            };
-            assert!(contains_address(template(divide), divide_helper));
-            assert!(contains_address(template(call_imm), call_imm_helper));
-
-            // SAFETY: `interpreter_step` points at the start of a step in the interpreter, which
-            // is initialized, never mutated and never freed.
-            let step = |opcode| unsafe {
-                std::slice::from_raw_parts(
-                    interpreter_step(version, opcode),
-                    1 << InterpreterGenerator::STEP_SIZE_LOG2,
-                )
-            };
-            assert!(contains_address(step(divide), divide_helper));
-            assert!(contains_address(step(call_imm), call_imm_helper));
-        }
-    }
 }

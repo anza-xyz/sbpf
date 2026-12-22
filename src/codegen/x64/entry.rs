@@ -52,7 +52,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
             )
         }
     };
-    let entry_point = SupportingCode::get().entry_point;
+    let entry_point = SupportingCode::get(version).entry_point;
     let config = executable.get_config();
     let meter = initial_meter(bpf, vm);
     let (max_call_depth, stack_frame_size) = (config.max_call_depth, config.stack_frame_size);

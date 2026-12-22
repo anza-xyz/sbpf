@@ -160,14 +160,15 @@ fn urem64<G: Generator + ?Sized>(out: &mut G, dst: Reg) {
 
 /// Build the code to execute the BPF instruction.
 pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
+    let version = out.version();
+    let supports = SupportingCode::get(version);
     #[cfg(feature = "tracer")]
     {
         load_next_insn_addr(out);
-        invoke_support(out, SupportingCode::get().trace);
+        invoke_support(out, supports.trace);
     }
     let opcode = out.opcode();
     let op = opcode.op();
-    let version = out.version();
     let (Some(dst), Some(src)) = (opcode.dst(), opcode.src()) else {
         return invalid_insn(out);
     };
@@ -295,7 +296,7 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
                 ebpf::BPF_ALU64_STORE => Width::W64,
                 _ => Width::W32,
             };
-            let helper = SupportingCode::get().divide.get_unsigned(div_op, width, dst, src);
+            let helper = supports.divide.get_unsigned(div_op, width, dst, src);
             load_next_insn_addr(out);
             invoke_support(out, helper);
         }
@@ -312,7 +313,7 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
                 ebpf::UDIV64_REG | ebpf::UREM64_REG => Width::W64,
                 _ => Width::W32,
             };
-            let helper = SupportingCode::get().divide.get_unsigned(div_op, width, dst, src);
+            let helper = supports.divide.get_unsigned(div_op, width, dst, src);
             load_next_insn_addr(out);
             invoke_support(out, helper);
         }
@@ -456,7 +457,7 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
                 }
                 _ => Width::W32,
             };
-            let divide = &SupportingCode::get().divide;
+            let divide = &supports.divide;
             let helper = if (op & ebpf::BPF_X) == ebpf::BPF_X {
                 divide.get_signed(div_op, width, dst, src)
             } else {
@@ -524,22 +525,20 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             load_next_insn_addr(out);
             out.meter_checked();
             match (version.static_syscalls(), src.0) {
-                (false, _) => invoke_support(out, SupportingCode::get().v0v1v2_call_imm),
-                (true, 1) => invoke_support(out, SupportingCode::get().call_imm),
-                (true, 0) => invoke_support(out, SupportingCode::get().syscall),
+                (false, _) | (true, 1) => invoke_support(out, supports.call_imm),
+                (true, 0) => invoke_support(out, supports.syscall.unwrap()),
                 (true, _) => x64asm!(out; jmp ->sig_invalid_insn),
             }
         }
         ebpf::CALL_REG => {
             load_next_insn_addr(out);
             out.meter_checked();
-            if version.callx_uses_src_reg() {
-                invoke_support(out, SupportingCode::get().callx[usize::from(src.0)]);
-            } else if version.callx_uses_dst_reg() {
-                invoke_support(out, SupportingCode::get().callx[usize::from(dst.0)]);
+            let callee = if version.callx_uses_src_reg() {
+                src
             } else {
-                invoke_support(out, SupportingCode::get().v0v1_callx);
-            }
+                dst
+            };
+            invoke_support(out, supports.callx[usize::from(callee.0)]);
         }
         ebpf::EXIT => {
             load_next_insn_addr(out);
@@ -584,7 +583,7 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             if !version.move_memory_instruction_classes() =>
         {
             let size = AccessSize::of(op);
-            let memory = &SupportingCode::get().memory;
+            let memory = &supports.memory;
             let fast_stack = !version.manual_stack_frame_bump();
             match op & ebpf::BPF_CLS_MASK {
                 ebpf::BPF_LDX if fast_stack && src == Reg::FRAME_PTR => {
@@ -654,7 +653,7 @@ pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEn
     let invalid_call_target = out.offset();
     x64asm!(out; mov RTEMP, [BYTE frame_disp!(next_insn) + rbp]);
     #[cfg(feature = "tracer")]
-    invoke_support(out, SupportingCode::get().trace);
+    invoke_support(out, SupportingCode::get(out.version()).trace);
 
     let sig_invalid_insn = out.offset();
     // If the budget was already exceeded at this point, that takes precedence.
@@ -826,7 +825,7 @@ fn translated_access<G: Generator + ?Sized>(
         ebpf::BPF_LDX => (src, AccessType::Load),
         _ => (dst, AccessType::Store),
     };
-    let translate = SupportingCode::get()
+    let translate = SupportingCode::get(out.version())
         .memory
         .translate(access_type, size, address);
     load_next_insn_addr(out);
