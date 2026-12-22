@@ -197,7 +197,7 @@ fn get_host_ptr<C: ContextObject>(
     let host_buffer = Result::from(interpreter.vm.memory().map(
         AccessType::Load,
         vm_addr,
-        std::mem::size_of::<u8>() as u64,
+        std::mem::size_of::<u8>() as u32,
     ))?;
     Ok(host_buffer.ptr().cast())
 }

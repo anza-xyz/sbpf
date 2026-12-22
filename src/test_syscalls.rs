@@ -22,6 +22,7 @@
 //! respect this convention.
 
 use crate::{declare_builtin_function, memory_region::AccessType, test_utils::TestContextObject};
+use std::convert::TryFrom;
 use std::str::from_utf8;
 
 declare_builtin_function!(
@@ -89,6 +90,7 @@ declare_builtin_function!(
         if len == 0 {
             return Ok(0);
         }
+        let len = u32::try_from(len)?;
         let buf = Result::from(
             context_object
                 .memory_mapping
@@ -155,6 +157,7 @@ declare_builtin_function!(
         if len == 0 {
             return Ok(0);
         }
+        let len = u32::try_from(len)?;
         let host_buffer = Result::from(context_object.memory_mapping.map(
             AccessType::Load,
             vm_addr,
