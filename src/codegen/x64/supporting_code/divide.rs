@@ -20,10 +20,12 @@ pub(in crate::codegen) enum Width {
 pub(in crate::codegen) struct DivideHelpers {
     /// One version for each operation, width, destination and source register combo.
     unsigned: [[[[u32; Reg::COUNT]; Reg::COUNT]; 2]; 2],
-    /// One version for each operation, width, destination and source register combo.
-    signed: [[[[u32; Reg::COUNT]; Reg::COUNT]; 2]; 2],
-    /// One version for each operation, width and destination register combo.
-    signed_imm: [[[u32; Reg::COUNT]; 2]; 2],
+    /// One version for each operation, width, destination and source register combo, if the SBPF
+    /// version has `enable_pqr`.
+    signed: Option<[[[[u32; Reg::COUNT]; Reg::COUNT]; 2]; 2]>,
+    /// One version for each operation, width and destination register combo, if the SBPF version
+    /// has `enable_pqr`.
+    signed_imm: Option<[[[u32; Reg::COUNT]; 2]; 2]>,
 }
 
 impl DivideHelpers {
@@ -47,7 +49,8 @@ impl DivideHelpers {
         dst: Reg,
         src: Reg,
     ) -> u32 {
-        self.signed[op as usize][width as usize][usize::from(dst.0)][usize::from(src.0)]
+        self.signed.expect("signed division requires `enable_pqr`")[op as usize][width as usize]
+            [usize::from(dst.0)][usize::from(src.0)]
     }
 
     /// The signed division or remainder of `dst` by the immediate of the instruction preceding the
@@ -56,13 +59,17 @@ impl DivideHelpers {
     /// Terminates the execution if the result overflows. The immediate is not checked for zero, as
     /// the verifier rejects that.
     pub(in crate::codegen) fn get_signed_imm(&self, op: DivOp, width: Width, dst: Reg) -> u32 {
-        self.signed_imm[op as usize][width as usize][usize::from(dst.0)]
+        self.signed_imm
+            .expect("signed division requires `enable_pqr`")[op as usize][width as usize]
+            [usize::from(dst.0)]
     }
 
-    pub(super) fn generate(out: &mut Asm, base: u32) -> Self {
+    pub(super) fn generate(out: &mut Asm, base: u32, version: SBPFVersion) -> Self {
         let mut unsigned = [[[[0; Reg::COUNT]; Reg::COUNT]; 2]; 2];
-        let mut signed = [[[[0; Reg::COUNT]; Reg::COUNT]; 2]; 2];
-        let mut signed_imm = [[[0; Reg::COUNT]; 2]; 2];
+        let mut signed = version
+            .enable_pqr()
+            .then_some([[[[0; Reg::COUNT]; Reg::COUNT]; 2]; 2]);
+        let mut signed_imm = version.enable_pqr().then_some([[[0; Reg::COUNT]; 2]; 2]);
         for op in [DivOp::Div, DivOp::Mod] {
             for width in [Width::W32, Width::W64] {
                 let (o, w) = (op as usize, width as usize);
@@ -72,11 +79,15 @@ impl DivideHelpers {
                         let s = usize::from(src.0);
                         unsigned[o][w][d][s] = address(out, base, true);
                         Self::div_mod(out, op, width, dst, src);
-                        signed[o][w][d][s] = address(out, base, true);
-                        Self::signed_div_rem(out, op, width, dst, Some(src));
+                        if let Some(signed) = &mut signed {
+                            signed[o][w][d][s] = address(out, base, true);
+                            Self::signed_div_rem(out, op, width, dst, Some(src));
+                        }
                     }
-                    signed_imm[o][w][d] = address(out, base, true);
-                    Self::signed_div_rem(out, op, width, dst, None);
+                    if let Some(signed_imm) = &mut signed_imm {
+                        signed_imm[o][w][d] = address(out, base, true);
+                        Self::signed_div_rem(out, op, width, dst, None);
+                    }
                 }
             }
         }
