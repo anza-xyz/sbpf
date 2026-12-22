@@ -37,8 +37,14 @@ pub(in crate::codegen) struct SupportingCode {
     pub(super) entry_point: u32,
     pub(super) divide: DivideHelpers,
     pub(super) memory: MemoryHelpers,
-    /// Keeps the code mapped.
-    _code: Mapping<ReadExecute>,
+    /// The addresses of all the generated code.
+    #[cfg(feature = "runtime-dev")]
+    code_range: std::ops::Range<u32>,
+    /// The memory the code is in, which is never freed, as the supporting code is in a static.
+    ///
+    /// Otherwise only keeps the code mapped.
+    #[cfg_attr(not(feature = "runtime-dev"), expect(dead_code))]
+    pub(in crate::codegen) code: Mapping<ReadExecute>,
 }
 
 mod call;
@@ -60,8 +66,46 @@ impl SupportingCode {
         &SUPPORTING_CODE
     }
 
+    /// The generated code, and the address of each of its routines.
+    #[cfg(feature = "runtime-dev")]
+    pub(in crate::codegen) fn debug_symbols(&self) -> (std::ops::Range<u32>, Vec<(String, usize)>) {
+        let mut symbols = vec![
+            ("call_imm".to_string(), self.call_imm as usize),
+            ("v0v1v2_call_imm".to_string(), self.v0v1v2_call_imm as usize),
+            ("v0v1_callx".to_string(), self.v0v1_callx as usize),
+            ("syscall".to_string(), self.syscall as usize),
+            ("entry_point".to_string(), self.entry_point as usize),
+            // See `signals`, which are generated first.
+            (
+                "sig_meter_exceeded".to_string(),
+                self.code_range.start as usize,
+            ),
+        ];
+        for (reg, callx) in self.callx.iter().enumerate() {
+            symbols.push((format!("callx_r{reg}"), *callx as usize));
+        }
+        #[cfg(feature = "tracer")]
+        symbols.push(("trace".to_string(), self.trace as usize));
+        self.memory.debug_symbols(&mut symbols);
+        self.divide.debug_symbols(&mut symbols);
+        (self.code_range.clone(), symbols)
+    }
+
     fn generate() -> SupportingCode {
-        let mut mapping = Mapping::sub2g(Self::LEN);
+        #[cfg(feature = "runtime-dev")]
+        let mut debug_image = super::super::debug::DebugImage::new("supports");
+        let mapping = cfg_select! {
+            feature = "runtime-dev" => debug_image.map_sub2g(Self::LEN),
+            _ => Mapping::sub2g(Self::LEN),
+        };
+        let supports = Self::assemble(mapping);
+        #[cfg(feature = "runtime-dev")]
+        super::super::debug::finish_supporting_code(debug_image, &supports);
+        supports
+    }
+
+    /// Assemble the supporting code into `mapping`, which it then runs from.
+    fn assemble(mut mapping: Mapping) -> SupportingCode {
         let base = u32::try_from(mapping.as_ptr() as usize).unwrap();
         let mut out = Asm::new(usize::try_from(base).unwrap());
         Self::signals(&mut out);
@@ -74,6 +118,8 @@ impl SupportingCode {
         let trace = Self::trace(&mut out, base);
         let entry_point = entry::entry_point(&mut out, base);
         let divide = DivideHelpers::generate(&mut out, base);
+        #[cfg(feature = "runtime-dev")]
+        let code_range = base..base.wrapping_add(u32::try_from(out.offset().0).unwrap());
         let code = out
             .finalize()
             .expect("failed to resolve the supporting code");
@@ -92,7 +138,9 @@ impl SupportingCode {
             memory,
             entry_point,
             divide,
-            _code: mapping.protect(),
+            #[cfg(feature = "runtime-dev")]
+            code_range,
+            code: mapping.protect(),
         }
     }
 }

@@ -328,9 +328,20 @@ impl UnsealedJitProgram {
     ///
     /// The pool may hand back recycled (i.e. uninit) memory.
     pub(crate) fn pooled_uninit(pc: usize, code_capacity: usize) -> Self {
+        let mapping = Mapping::pooled(Self::mapping_len(pc, code_capacity));
+        Self::in_mapping(mapping, pc, code_capacity)
+    }
+
+    /// The length of the mapping that [`Self::in_mapping`] needs.
+    pub(crate) fn mapping_len(pc: usize, code_capacity: usize) -> usize {
+        let (_, pc_size, text_capacity) = Self::layout(pc, code_capacity);
+        pc_size.saturating_add(text_capacity)
+    }
+
+    /// Like [`Self::pooled_uninit`], but in the given `mapping` of [`Self::mapping_len`] bytes.
+    pub(crate) fn in_mapping(mapping: Mapping, pc: usize, code_capacity: usize) -> Self {
         let (pc_len, pc_size, text_capacity) = Self::layout(pc, code_capacity);
         let text_end = pc_size.saturating_add(text_capacity);
-        let mapping = Mapping::pooled(text_end);
         let Ok([pc_section, text_section]) = mapping.split([0..pc_len, pc_size..text_end]) else {
             unreachable!("mapping split failed for some reason");
         };
@@ -405,6 +416,8 @@ impl UnsealedJitProgram {
             text_section: text_section.protect(),
             parrot: false,
             random_key: 0,
+            #[cfg(all(feature = "runtime-dev", target_arch = "x86_64"))]
+            debug_registration: None,
         })
     }
 }
@@ -413,6 +426,14 @@ impl UnsealedJitProgram {
 ///
 /// See [`UnsealedJitProgram::seal`].
 pub struct JitProgram {
+    /// The registration of the code with debuggers.
+    ///
+    /// See `codegen::debug`.
+    ///
+    /// NOTE: Order of this field matters. It has to be dropped first, so
+    /// that the debugger is informed before code is unmapped.
+    #[cfg(all(feature = "runtime-dev", target_arch = "x86_64"))]
+    pub(crate) debug_registration: Option<crate::codegen::debug::Registration>,
     /// Offset to each BPF instruction's machine code within `text_section`.
     pc_section: Mapping<Read>,
     /// The executable machine code.

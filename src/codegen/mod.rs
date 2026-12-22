@@ -11,7 +11,7 @@
 //!
 //! TODO: write full README.md for this.
 
-mod debug;
+pub mod debug;
 mod generate;
 mod host;
 mod templates;

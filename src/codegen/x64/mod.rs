@@ -139,7 +139,10 @@ pub(super) use insn::{
 pub(super) use relocation::{
     TemplateRelocation, TemplateRelocationKind, MAX_JIT_TEMPLATE_SIZE, MAX_RELOCATIONS,
 };
-use supporting_code::SupportingCode;
+cfg_select! {
+    feature = "runtime-dev" => { pub(super) use supporting_code::SupportingCode; }
+    _ => { use supporting_code::SupportingCode; }
+}
 
 /// Declare a function or a function pointer type with the ABI of the host functions that the
 /// generated code calls.
