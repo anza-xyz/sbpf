@@ -139,7 +139,7 @@ pub(super) use insn::{
 pub(super) use relocation::{
     TemplateRelocation, TemplateRelocationKind, MAX_JIT_TEMPLATE_SIZE, MAX_RELOCATIONS,
 };
-use supporting_code::SupportingCode;
+pub(super) use supporting_code::SupportingCode;
 
 /// Declare a function or a function pointer type with the ABI of the host functions that the
 /// generated code calls.
@@ -195,6 +195,8 @@ pub(super) type IslandEntries = [usize; IslandEntry::COUNT];
 pub(super) fn map_interpreter(len: usize) -> Mapping {
     Mapping::sub2g(len)
 }
+
+const SUPPORTS_ALIGNMENT: usize = 16;
 
 /// The interpreter steps are 128 bytes.
 pub(super) const INTERPRETER_STEP_SIZE_LOG2: u8 = 7;

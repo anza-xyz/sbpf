@@ -17,7 +17,8 @@ impl SupportingCode {
     /// Call the BPF function given in `rax`.
     ///
     /// The meter must have been validated already.
-    fn internal_call(out: &mut Asm, version: SBPFVersion, callee: Callee) {
+    fn internal_call<G: Generator + ?Sized>(out: &mut G, callee: Callee) {
+        let version = out.version();
         let [outside, too_deep, interpreted, resolved, high_stack_mode_switch, post_call] =
             std::array::from_fn(|_| out.new_dynamic_label());
         let insn_mask = (ebpf::INSN_SIZE as i8).checked_neg().unwrap();
@@ -135,10 +136,11 @@ impl SupportingCode {
         );
     }
 
-    pub(super) fn call_imm(out: &mut Asm, base: u32, version: SBPFVersion) -> u32 {
-        let start = address(out, base, true);
+    pub(super) fn call_imm<G: Generator + ?Sized>(out: &mut G) -> u32 {
+        let version = out.version();
+        let start = entry(out);
         let not_internal = out.new_dynamic_label();
-        validate_meter(out);
+        bpf_validate_meter(out);
         if version.static_syscalls() {
             x64asm!(out
                 ; movsxd rax, DWORD [RTEMP - 4]
@@ -149,14 +151,14 @@ impl SupportingCode {
             );
         } else {
             x64asm!(out
-                ;; Self::invoke_dispatcher(out, version)
+                ;; Self::invoke_dispatcher(out)
                 ; cmp dl, HostCallStatus::CallInternal as i8
                 ; jne =>not_internal
                 ; shl rax, 3
                 ;; reload_after_sysv64_call(out)
             );
         }
-        Self::internal_call(out, version, Callee::Offset);
+        Self::internal_call(out, Callee::Offset);
 
         x64asm!(out
             ; =>not_internal
@@ -169,39 +171,39 @@ impl SupportingCode {
         start
     }
 
-    pub(super) fn callx(out: &mut Asm, base: u32, version: SBPFVersion) -> u32 {
+    pub(super) fn callx<G: Generator + ?Sized>(out: &mut G) -> u32 {
+        let version = out.version();
         let common = out.new_dynamic_label();
-        let start = address(out, base, true);
+        let start = entry(out);
         x64asm!(out
             ; =>common
-            ;; validate_meter(out)
+            ;; bpf_validate_meter(out)
             ; sub rax, [BYTE frame_disp!(text_section_host_to_vm) + rbp]
-            ;; Self::internal_call(out, version, Callee::AbsoluteAddress)
+            ;; Self::internal_call(out, Callee::AbsoluteAddress)
         );
         if version.callx_uses_src_reg() || version.callx_uses_dst_reg() {
             start
         } else {
-            Self::callx_imm(out, base, common)
+            Self::callx_imm(out, common)
         }
     }
 
-    fn callx_imm(out: &mut Asm, base: u32, common: DynamicLabel) -> u32 {
+    fn callx_imm<G: Generator + ?Sized>(out: &mut G, common: DynamicLabel) -> u32 {
         // v0 and v1 store the register in the immediate field, so load the callee into `rax` with a
         // table dispatch based on the register number.
         const STUB_SIZE: usize = 8;
         let invalid = out.new_dynamic_label();
-        let stubs = address(out, base, true);
+        let stubs = i32::try_from(entry(out)).unwrap();
         for reg in Reg::ALL {
-            let stub_start = out.offset().0;
+            let stub_start = out.offset();
             x64asm!(out
                 ; mov rax, Rq(reg)
                 ; jmp =>common
                 ; .align STUB_SIZE
             );
-            assert_eq!(out.offset().0.checked_sub(stub_start).unwrap(), STUB_SIZE);
+            assert_eq!(out.offset().checked_sub(stub_start).unwrap(), STUB_SIZE);
         }
-        let start = address(out, base, true);
-        let stubs = i32::try_from(stubs as usize).expect("supports in the first 2 GiB");
+        let start = entry(out);
         let last_register = (GPREG_MAP.len() as i32).checked_sub(1).unwrap();
         x64asm!(out
             ; mov eax, [RTEMP - 4]
@@ -210,20 +212,22 @@ impl SupportingCode {
             // Scale part of SIB has to be a literal. Change both lines at the same time.
             ;; const { assert!(STUB_SIZE == 8) }
             ; lea rax, [ DWORD stubs + rax * 8 ]
+            // `stubs` is an offset from the start of the code.
+            ; add rax, [BYTE frame_disp!(code) + rbp]
             ; jmp rax
 
             ; =>invalid
-            ;; validate_meter(out)
+            ;; bpf_validate_meter(out)
             ;; terminate(out, SIG_INVALID_INSN)
         );
         start
     }
 
     /// Syscall trampoline of the versions with `static_syscalls`.
-    pub(super) fn syscall(out: &mut Asm, base: u32, version: SBPFVersion) -> u32 {
-        let start = address(out, base, true);
-        validate_meter(out);
-        Self::invoke_dispatcher(out, version);
+    pub(super) fn syscall<G: Generator + ?Sized>(out: &mut G) -> u32 {
+        let start = entry(out);
+        bpf_validate_meter(out);
+        Self::invoke_dispatcher(out);
         Self::return_from_syscall(out);
         start
     }
@@ -233,7 +237,7 @@ impl SupportingCode {
     /// `RTEMP` is expected to address the instruction conaining the call operation.
     ///
     /// Leaves the registers spilled by [`spill_for_sysv64_call`], and the result in `rax` and `dl`.
-    fn invoke_dispatcher(out: &mut Asm, version: SBPFVersion) {
+    fn invoke_dispatcher<G: Generator + ?Sized>(out: &mut G) {
         x64asm!(out
             ;; spill_for_sysv64_call(out)
             ; mov rdi, rax
@@ -242,8 +246,8 @@ impl SupportingCode {
             ;; const { assert!(RMETER == RDX) }
             ; sub RMETER, RTEMP
             ; shr RMETER, 3
-            ;;  if !version.static_syscalls() {
-                x64asm!(out; mov rcx, [DWORD frame_disp!(DWORD function_registry) + rbp]);
+            ;;  if !out.version().static_syscalls() {
+                x64asm!(out; mov rcx, [BYTE frame_disp!(function_registry) + rbp]);
             }
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; mov rax, [BYTE frame_disp!(call_dispatcher) + rbp]
@@ -253,7 +257,7 @@ impl SupportingCode {
 
     /// Return to the guest after [`Self::invoke_dispatcher`] has executed a syscall, or terminate
     /// if it failed.
-    fn return_from_syscall(out: &mut Asm) {
+    fn return_from_syscall<G: Generator + ?Sized>(out: &mut G) {
         let failed = out.new_dynamic_label();
         x64asm!(out
             // The syscall consumes the meter even if it failed.

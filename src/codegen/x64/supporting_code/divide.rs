@@ -34,15 +34,15 @@ impl DivideHelpers {
         self.signed.expect("signed division requires `enable_pqr`")[op as usize][width as usize]
     }
 
-    pub(super) fn generate(out: &mut Asm, base: u32, version: SBPFVersion) -> Self {
-        if !version.enable_pqr() {
+    pub(super) fn generate<G: Generator + ?Sized>(out: &mut G) -> Self {
+        if !out.version().enable_pqr() {
             return Self { signed: None };
         }
         let mut signed = [[0; 2]; 2];
         let [zero, overflow] = std::array::from_fn(|_| out.new_dynamic_label());
         for op in [DivOp::Div, DivOp::Mod] {
             for width in [Width::W32, Width::W64] {
-                signed[op as usize][width as usize] = address(out, base, true);
+                signed[op as usize][width as usize] = entry(out);
                 Self::signed_div_rem(out, op, width, zero, overflow);
             }
         }
@@ -51,7 +51,7 @@ impl DivideHelpers {
                 ; =>label
                 ; mov RMETER, [rsp + 8]
                 ; mov RTEMP, [rsp + 16]
-                ;; validate_meter(out)
+                ;; bpf_validate_meter(out)
                 ;; terminate(out, code)
             );
         }
@@ -61,8 +61,8 @@ impl DivideHelpers {
     }
 
     /// Jumps to `zero` if the divisor is zero and to `overflow` for `_::MIN / -1`.
-    fn signed_div_rem(
-        out: &mut Asm,
+    fn signed_div_rem<G: Generator + ?Sized>(
+        out: &mut G,
         op: DivOp,
         width: Width,
         zero: DynamicLabel,
@@ -97,7 +97,7 @@ impl DivideHelpers {
     }
 
     /// Return the quotient in `rax` or the remainder in `rdx`.
-    fn return_result(out: &mut Asm, op: DivOp) {
+    fn return_result<G: Generator + ?Sized>(out: &mut G, op: DivOp) {
         match op {
             DivOp::Div => {}
             DivOp::Mod => x64asm!(out; mov rax, rdx),

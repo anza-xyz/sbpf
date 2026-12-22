@@ -47,7 +47,7 @@ impl MemoryHelpers {
         self.translate[access_type_index(access_type)][size as usize][usize::from(address.0)]
     }
 
-    pub(super) fn generate(out: &mut Asm, base: u32) -> Self {
+    pub(super) fn generate<G: Generator + ?Sized>(out: &mut G) -> Self {
         let mut translate = [[[0; Reg::COUNT]; 4]; 2];
         let failed = out.new_dynamic_label();
         for access_type in [AccessType::Load, AccessType::Store] {
@@ -72,22 +72,15 @@ impl MemoryHelpers {
                 let z = size as usize;
                 let miss = misses[z];
                 for address in Reg::ALL {
-                    translate[a][z][usize::from(address.0)] = Self::generate_translate(
-                        out,
-                        base,
-                        access_type,
-                        size,
-                        address,
-                        SLOT_BITS,
-                        miss,
-                    );
+                    translate[a][z][usize::from(address.0)] =
+                        Self::generate_translate(out, access_type, size, address, SLOT_BITS, miss);
                 }
             }
         }
         x64asm!(out
             ; =>failed
             // Running out of budget takes precedence over the memory error.
-            ;; validate_meter(out)
+            ;; bpf_validate_meter(out)
             ;; terminate(out, SIG_PROGRAM_RESULT)
         );
         Self { translate }
@@ -96,16 +89,15 @@ impl MemoryHelpers {
     /// The translation of access to `size` bytes at `address` plus offset, see [`Self::translate`].
     ///
     /// The aligned regions are looked up inline.
-    fn generate_translate(
-        out: &mut Asm,
-        base: u32,
+    fn generate_translate<G: Generator + ?Sized>(
+        out: &mut G,
         access_type: AccessType,
         size: AccessSize,
         address: Reg,
         slot_bits: u8,
         miss: DynamicLabel,
     ) -> u32 {
-        let start = super::address(out, base, true);
+        let start = entry(out);
         let restore = out.new_dynamic_label();
         let len = i8::try_from(size.len()).unwrap();
         let field = |offset: usize| i8::try_from(offset).unwrap();
@@ -152,8 +144,8 @@ impl MemoryHelpers {
     /// if the access is not allowed.
     ///
     /// Expects [`host::MeterSlots`] on the top of the stack: `RMETER` pushed before `RTEMP`.
-    fn generate_translate_host(
-        out: &mut Asm,
+    fn generate_translate_host<G: Generator + ?Sized>(
+        out: &mut G,
         access_type: AccessType,
         start: DynamicLabel,
         failed: DynamicLabel,

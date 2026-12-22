@@ -1,6 +1,8 @@
-//! Code shared by the JIT and the interpreter of an SBPF version, generated once for each version
-//! into its own executable memory below 2 GiB, so that it can be called with a more concise
-//! instruction sequence.
+//! Routines called by the code generated for the BPF instructions.
+//!
+//! The JIT output and the interpreter each contain their own, which they call with a relative
+//! `call`, as that is predicted better than an indirect one. For the JIT they are generated as
+//! a position independent template.
 
 use super::*;
 use crate::codegen::generate::InterpreterGenerator;
@@ -9,20 +11,18 @@ use crate::codegen::{
     SIG_CALL_DEPTH_EXCEEDED, SIG_CALL_OUTSIDE_TEXT_SEGMENT, SIG_DIVIDE_BY_ZERO,
     SIG_DIVIDE_OVERFLOW, SIG_INVALID_INSN, SIG_PROGRAM_RESULT,
 };
-use crate::memory_management::{Mapping, ReadExecute};
-use crate::program::SBPFVersion;
-use dynasmrt::x64::X64Relocation;
-use dynasmrt::{DynamicLabel, DynasmApi, DynasmLabelApi, VecAssembler};
-use std::sync::LazyLock;
+use dynasmrt::DynamicLabel;
+use insn::{bpf_validate_meter, terminate};
 
-/// The routines available to call with `invoke_support`.
+/// The offsets of the routines available to call with `invoke_support`, from the start of the
+/// interpreter or the JIT output they are in.
 ///
 /// All routines expect `RTEMP` to contain the address of the next BPF instruction (cf.
 /// `load_next_insn_addr`.)
 pub(in crate::codegen) struct SupportingCode {
     /// `CALL_IMM`, except for the syscalls of the versions with `static_syscalls`.
     pub(super) call_imm: u32,
-    /// `CALL_REG`. Called through [`Frame::callx`](entry::Frame::callx).
+    /// `CALL_REG`.
     ///
     /// Expects the callee in `rax`, except for SBPFv0 and v1, which have the register in
     /// the immediate.
@@ -36,8 +36,6 @@ pub(in crate::codegen) struct SupportingCode {
     pub(super) entry_point: u32,
     pub(super) divide: DivideHelpers,
     pub(super) memory: MemoryHelpers,
-    /// Keeps the code mapped.
-    _code: Mapping<ReadExecute>,
 }
 
 mod call;
@@ -47,73 +45,39 @@ mod memory;
 pub(super) use divide::{DivOp, DivideHelpers, Width};
 pub(super) use memory::MemoryHelpers;
 
-pub(super) type Asm = VecAssembler<X64Relocation>;
-
-static SUPPORTING_CODE: [LazyLock<SupportingCode>; 5] = [
-    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V0)),
-    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V1)),
-    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V2)),
-    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V3)),
-    LazyLock::new(|| SupportingCode::generate(SBPFVersion::V4)),
-];
-
 impl SupportingCode {
-    /// How much memory we need for the supports. Increase as needed.
-    const LEN: usize = 16 * 1024;
-
-    /// The supporting code for the SBPF `version`.
-    pub(in crate::codegen) fn get(version: SBPFVersion) -> &'static SupportingCode {
-        &SUPPORTING_CODE[version as usize]
-    }
-
-    fn generate(version: SBPFVersion) -> SupportingCode {
-        let mut mapping = Mapping::sub2g(Self::LEN);
-        let base = u32::try_from(mapping.as_ptr() as usize).unwrap();
-        let mut out = Asm::new(usize::try_from(base).unwrap());
-        Self::signals(&mut out);
-        let call_imm = Self::call_imm(&mut out, base, version);
-        let callx = Self::callx(&mut out, base, version);
-        let memory = MemoryHelpers::generate(&mut out, base);
-        let syscall = version
-            .static_syscalls()
-            .then(|| Self::syscall(&mut out, base, version));
+    pub(in crate::codegen) fn generate<G: Generator + ?Sized>(out: &mut G) -> Self {
+        Self::signals(out);
+        let call_imm = Self::call_imm(out);
+        let callx = Self::callx(out);
+        let memory = MemoryHelpers::generate(out);
+        let syscall = out.version().static_syscalls().then(|| Self::syscall(out));
         #[cfg(feature = "tracer")]
-        let trace = Self::trace(&mut out, base);
-        let entry_point = entry::entry_point(&mut out, base);
-        let divide = DivideHelpers::generate(&mut out, base, version);
-        let code = out
-            .finalize()
-            .expect("failed to resolve the supporting code");
-        mapping
-            .get_mut(..code.len())
-            .expect("supporting code is too long!")
-            .copy_from_slice(&code);
+        let trace = Self::trace(out);
+        let entry_point = entry::entry_point(out);
+        let divide = DivideHelpers::generate(out);
         Self {
             call_imm,
             callx,
             syscall,
             #[cfg(feature = "tracer")]
             trace,
-            memory,
             entry_point,
             divide,
-            _code: mapping.protect(),
+            memory,
         }
     }
 }
 
-/// Where the code for the next support function in `out` should be generated.
-pub(super) fn address(out: &mut Asm, base: u32, align_for_call: bool) -> u32 {
-    if align_for_call {
-        x64asm!(out; .align 16);
-    }
-    let offset = u32::try_from(out.offset().0).unwrap();
-    base.checked_add(offset).unwrap()
+/// The offset where the code for the next support function in `out` should be generated.
+pub(super) fn entry<G: Generator + ?Sized>(out: &mut G) -> u32 {
+    x64asm!(out; .align SUPPORTS_ALIGNMENT);
+    u32::try_from(out.offset()).unwrap()
 }
 
 impl SupportingCode {
     /// Where the supporting functions continue when the instruction meter is exceeded.
-    fn signals(out: &mut Asm) {
+    fn signals<G: Generator + ?Sized>(out: &mut G) {
         x64asm!(out
             ; ->sig_meter_exceeded:
             ;; terminate(out, SIG_EXCEEDED_MAX_INSTRUCTIONS)
@@ -121,30 +85,10 @@ impl SupportingCode {
     }
 }
 
-/// See [`super::insn::terminate`].
-fn terminate(out: &mut Asm, code: i8) {
-    if code != SIG_EXCEEDED_MAX_INSTRUCTIONS {
-        x64asm!(out; sub RMETER, RTEMP);
-    } else {
-        x64asm!(out; lea RTEMP, [RMETER + 8]);
-    }
-    x64asm!(out
-        ; mov al, code
-        ; jmp QWORD [BYTE frame_disp!(exit) + rbp]
-    );
-}
-
-/// See [`super::insn::bpf_validate_meter`].
-fn validate_meter(out: &mut Asm) {
-    x64asm!(out
-        ; cmp RTEMP, RMETER
-        ; ja ->sig_meter_exceeded
-    );
-}
 #[cfg(feature = "tracer")]
 impl SupportingCode {
-    fn trace(out: &mut Asm, base: u32) -> u32 {
-        let start = address(out, base, true);
+    fn trace<G: Generator + ?Sized>(out: &mut G) -> u32 {
+        let start = entry(out);
         spill_for_sysv64_call(out);
         for reg in Reg::ALL {
             if !is_clobbered_by_sysv64(reg) {
@@ -199,7 +143,7 @@ fn register_slot(reg: Reg) -> i32 {
 ///
 /// Leaves the stack aligned for the call if it was after an even number of pushes. Does not touch
 /// the registers or the flags.
-fn push_for_sysv64_call(out: &mut Asm) {
+fn push_for_sysv64_call<G: Generator + ?Sized>(out: &mut G) {
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
             x64asm!(out; push Rq(reg));
@@ -210,7 +154,7 @@ fn push_for_sysv64_call(out: &mut Asm) {
 }
 
 /// Undo [`push_for_sysv64_call`]. Does not touch the flags.
-fn pop_after_sysv64_call(out: &mut Asm) {
+fn pop_after_sysv64_call<G: Generator + ?Sized>(out: &mut G) {
     for &reg in Reg::ALL.iter().rev() {
         if is_clobbered_by_sysv64(reg) {
             x64asm!(out; pop Rq(reg));
@@ -227,7 +171,7 @@ fn is_clobbered_by_sysv64(reg: Reg) -> bool {
 /// into [`EbpfVm::registers`].
 ///
 /// Leaves the `EbpfVm` in `rax`.
-fn spill_for_sysv64_call(out: &mut Asm) {
+fn spill_for_sysv64_call<G: Generator + ?Sized>(out: &mut G) {
     x64asm!(out
         ; push RTEMP
         ; push RMETER
@@ -242,7 +186,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
 
 /// Undo [`spill_for_sysv64_call`], taking the BPF registers from [`EbpfVm::registers`]. Does not
 /// touch the flags or `rax`.
-fn reload_after_sysv64_call(out: &mut Asm) {
+fn reload_after_sysv64_call<G: Generator + ?Sized>(out: &mut G) {
     // `RTEMP` is popped right after.
     x64asm!(out; mov rcx, [BYTE frame_disp!(vm) + rbp]);
     for reg in Reg::ALL {
@@ -259,7 +203,7 @@ fn reload_after_sysv64_call(out: &mut Asm) {
 /// Store the BPF register `reg` into [`EbpfVm::registers`]
 ///
 /// Expects `EbpfVm` in `rax`.
-fn store_bpf_register(out: &mut Asm, reg: Reg) {
+fn store_bpf_register<G: Generator + ?Sized>(out: &mut G, reg: Reg) {
     // Spelled out with `rax`, as a register operand makes `dynasm` encode the address with a SIB
     // byte and a 32-bit displacement.
     match i8::try_from(register_slot(reg)) {
@@ -274,7 +218,7 @@ fn store_bpf_register(out: &mut Asm, reg: Reg) {
 /// Load the BPF register `reg` from [`EbpfVm::registers`]
 ///
 /// Expects `EbpfVm` in `rcx`.
-pub(super) fn load_bpf_register(out: &mut Asm, reg: Reg) {
+pub(super) fn load_bpf_register<G: Generator + ?Sized>(out: &mut G, reg: Reg) {
     // See `store_bpf_register`.
     match i8::try_from(register_slot(reg)) {
         Ok(slot) => x64asm!(out; mov Rq(reg), [BYTE slot + rcx]),
@@ -286,7 +230,7 @@ pub(super) fn load_bpf_register(out: &mut Asm, reg: Reg) {
 }
 
 /// Trap if the stack is not aligned for a host function call.
-fn debug_assert_sysv64_call_stack_alignment(out: &mut Asm) {
+fn debug_assert_sysv64_call_stack_alignment<G: Generator + ?Sized>(out: &mut G) {
     if !crate::codegen::debug::options().stack_checks {
         return;
     }
@@ -300,7 +244,7 @@ fn debug_assert_sysv64_call_stack_alignment(out: &mut Asm) {
 }
 
 /// Trap if the stack is not aligned for an internal call of BPF code.
-fn debug_assert_bpf_call_stack_alignment(out: &mut Asm) {
+fn debug_assert_bpf_call_stack_alignment<G: Generator + ?Sized>(out: &mut G) {
     if !crate::codegen::debug::options().stack_checks {
         return;
     }

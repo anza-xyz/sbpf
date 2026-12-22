@@ -1,7 +1,7 @@
 //! Starting the execution of the guest BPF code.
 
-use super::supporting_code::{address, load_bpf_register, Asm, SupportingCode};
-use crate::codegen::generate::{self, Reg, TemplateOpcode};
+use super::supporting_code::{entry, load_bpf_register};
+use crate::codegen::generate::{self, Generator, Reg, TemplateOpcode};
 use crate::codegen::host;
 use crate::codegen::{finish_execution, initial_meter};
 use crate::ebpf;
@@ -9,7 +9,6 @@ use crate::elf::Executable;
 use crate::memory_region::{MappingHeader, MemoryRegion};
 use crate::program::{JitProgram, SBPFVersion};
 use crate::vm::{Config, ContextObject, EbpfVm};
-use dynasmrt::{DynasmApi, DynasmLabelApi};
 use std::convert::TryFrom;
 use std::num::NonZeroU64;
 
@@ -28,7 +27,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
     let version = executable.get_sbpf_version();
     let (bpf_vm_addr, bpf) = executable.get_text_bytes();
     let pc = vm.registers[11] as usize;
-    let (start_addr, insn, jit_pc_section, code) = match jit {
+    let (start_addr, insn, jit_pc_section, code, supports) = match jit {
         Some(program) => {
             let (pc_section, text_section) = (program.pc_section(), program.text_section());
             (
@@ -37,22 +36,25 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
                     .wrapping_add(ebpf::INSN_SIZE.wrapping_add(program.random_key as usize)),
                 pc_section.as_ptr(),
                 text_section.as_ptr(),
+                generate::jit_templates(version).supports(),
             )
         }
         None => {
             // `pc` is bounds checked by the indexing below.
             let starting_insn = bpf.as_chunks::<{ ebpf::INSN_SIZE }>().0[pc];
             let opcode = TemplateOpcode::of(u64::from_le_bytes(starting_insn));
+            let interpreter = generate::interpreter(version);
             (
                 generate::interpreter_step(version, opcode) as usize,
                 bpf.as_ptr()
                     .wrapping_add(pc.wrapping_add(1).wrapping_mul(ebpf::INSN_SIZE)),
                 std::ptr::null(),
-                generate::interpreter(version).steps.as_ptr(),
+                interpreter.code.as_ptr(),
+                &interpreter.supports,
             )
         }
     };
-    let supports = SupportingCode::get(version);
+    let entry_point = code.wrapping_add(supports.entry_point as usize);
     let config = executable.get_config();
     let meter = initial_meter(bpf, vm);
     let (max_call_depth, stack_frame_size) = (config.max_call_depth, config.stack_frame_size);
@@ -97,7 +99,6 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         code,
         call_dispatcher: host::call_dispatcher::<C>(version),
         function_registry: std::ptr::from_ref(executable.get_function_registry()).cast(),
-        callx: std::ptr::with_exposed_provenance(supports.callx as usize),
         calls_remaining: max_call_depth as u64,
         stack_frame_bump,
         stack_check,
@@ -161,7 +162,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
             "call r8",
             "pop rbx",
             inout("rsi") &raw mut frame => r0,
-            inout("r8") supports.entry_point => _,
+            inout("r8") entry_point => _,
             inout("rax") insn => exit_code,
             inout("rcx") start_addr => last_pc_address,
             inout("rdx") meter => remaining,
@@ -319,7 +320,7 @@ pub(super) use frame_disp;
 
 /// The state of an execution.
 ///
-/// [`SupportingCode::entry_point`] copies it right below its frame pointer.
+/// [`entry_point`] copies it right below its frame pointer.
 ///
 /// These fields can be referred at any time in guest code with `[BYTE frame_disp!(field) + rbp]` or
 /// `[frame_disp!(DWORD field) + rbp]` depending on the field offset.
@@ -343,7 +344,7 @@ pub(super) struct Frame {
     /// This allows memory operations reference this field directly without having to suffer a
     /// dependent-load through the `vm` field.
     pub(super) memory_regions: *mut MemoryRegion,
-    /// Where `terminate` jumps to. Set up by [`SupportingCode::entry_point`].
+    /// Where `terminate` jumps to. Set up by [`entry_point`].
     pub(super) exit: *const u8,
     /// The address of the instruction following the target of the call (or the call just executed)
     /// in anticipation of possible invalid instruction exception.
@@ -362,8 +363,6 @@ pub(super) struct Frame {
     pub(super) code: *const u8,
     /// See [`host::call_dispatcher`].
     pub(super) call_dispatcher: *const u8,
-    /// [`SupportingCode::callx`] appropriate for the version.
-    pub(super) callx: *const u8,
     /// How many more internal calls there can be before `CallDepthExceeded`.
     pub(super) calls_remaining: u64,
     /// How much a call moves the frame pointer by.
@@ -378,12 +377,12 @@ pub(super) struct Frame {
 
 /// The guest-side part of starting the execution of the guest code.
 ///
-/// The supporting function generated here (see [`SupportingCode`]) is called by [`enter`].
-pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
+/// The supporting function generated here (see [`SupportingCode`](super::SupportingCode)) is called by [`enter`].
+pub(super) fn entry_point<G: Generator + ?Sized>(out: &mut G) -> u32 {
     // Expects `rsi` to point at the `Frame`, `RINSN` and `RMETER` to be initialized to their
     // namesakes, and `rcx` to the machine code (jitted or interpreter step) for the first BPF
     // instruction to execute.
-    let start = address(out, base, true);
+    let start = entry(out);
     let after_dispatch = out.new_dynamic_label();
     const FRAME_SIZE: i32 = std::mem::size_of::<Frame>() as i32;
     let reserved_size = i32::try_from(std::mem::size_of::<Frame>().next_multiple_of(16)).unwrap();
