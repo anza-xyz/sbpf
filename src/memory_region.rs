@@ -7,15 +7,14 @@ use crate::{
     program::SBPFVersion,
     vm::{Config, ContextObject, EncryptedHostAddressToEbpfVm},
 };
-use std::fmt::Formatter;
-use std::{
-    alloc::{self, Layout},
-    array,
-    cell::UnsafeCell,
-    fmt, mem,
-    ops::Range,
-    ptr,
+use alloc::{
+    alloc::{alloc, handle_alloc_error, Layout},
+    boxed::Box,
+    vec,
+    vec::Vec,
 };
+use core::fmt::Formatter;
+use core::{array, cell::UnsafeCell, fmt, mem, ops::Range, ptr};
 
 /// Types that can be used as backing memory for memory mappings.
 ///
@@ -54,7 +53,7 @@ unsafe impl<T: VmExposable> HostMemoryObject for *const T {
     fn host(self) -> HostBuffer {
         HostBuffer::Immutable(ptr::slice_from_raw_parts(
             self.cast(),
-            std::mem::size_of::<T>(),
+            core::mem::size_of::<T>(),
         ))
     }
 }
@@ -63,7 +62,7 @@ unsafe impl<T: VmExposableMut> HostMemoryObject for *mut T {
     fn host(self) -> HostBuffer {
         HostBuffer::Mutable(ptr::slice_from_raw_parts_mut(
             self.cast(),
-            std::mem::size_of::<T>(),
+            core::mem::size_of::<T>(),
         ))
     }
 }
@@ -158,7 +157,7 @@ impl HostBuffer {
 
     /// Subslice this host buffer with the provided range.
     #[inline]
-    pub fn get(self, range: std::ops::Range<usize>) -> Option<Self> {
+    pub fn get(self, range: core::ops::Range<usize>) -> Option<Self> {
         if range.end > self.len() {
             return None;
         }
@@ -414,14 +413,14 @@ impl fmt::Debug for MemoryRegion {
     }
 }
 
-impl std::cmp::PartialOrd for MemoryRegion {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+impl core::cmp::PartialOrd for MemoryRegion {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl std::cmp::Ord for MemoryRegion {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+impl core::cmp::Ord for MemoryRegion {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.vm_addr.cmp(&other.vm_addr)
     }
 }
@@ -435,8 +434,8 @@ pub enum AccessType {
     Store,
 }
 
-impl std::fmt::Display for AccessType {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+impl core::fmt::Display for AccessType {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         f.write_str(match self {
             Self::Load => "reading",
             Self::Store => "writing",
@@ -452,7 +451,7 @@ pub(crate) struct MappingHeader {
     max_call_depth: i64,
     stack_frame_size: i64,
     /// The length of [`MemoryMapping::regions`].
-    #[cfg_attr(not(target_arch = "x86_64"), expect(dead_code))]
+    #[cfg_attr(not(all(feature = "std", target_arch = "x86_64")), expect(dead_code))]
     pub(crate) regions_len: usize,
     /// The number of aligned regions, and the index of the first unaligned region (if any).
     aligned_regions: usize,
@@ -484,7 +483,7 @@ impl MappingHeader {
     fn slot_size(&self) -> u64 {
         let bits = self.virtual_address_bits;
         // SAFETY: `bits` is the `trailing_zeros` of a non-zero `usize`.
-        unsafe { std::hint::assert_unchecked(bits < u64::BITS) };
+        unsafe { core::hint::assert_unchecked(bits < u64::BITS) };
         1u64.wrapping_shl(bits)
     }
 }
@@ -535,9 +534,9 @@ impl MemoryMapping {
             .0
             .pad_to_align();
         // SAFETY: `layout` is not zero-sized, it includes the `MappingHeader`.
-        let data = unsafe { alloc::alloc(layout) };
+        let data = unsafe { alloc(layout) };
         if data.is_null() {
-            alloc::handle_alloc_error(layout);
+            handle_alloc_error(layout);
         }
         // Unintuitively, the length of the slice is the number of the regions.
         let mapping = ptr::slice_from_raw_parts_mut(data, len) as *mut Self;
@@ -603,7 +602,7 @@ impl MemoryMapping {
             }
         }
         // The aligned regions are the common case.
-        std::hint::cold_path();
+        core::hint::cold_path();
         if let Some((_, region)) = self.find_unaligned_region(vm_addr) {
             if let Some(buffer) = Self::map_unaligned_region(region, access_type, vm_addr, len) {
                 return StableResult::Ok(buffer);
@@ -681,7 +680,7 @@ impl MemoryMapping {
             }
         }
         // The aligned regions are the common case.
-        std::hint::cold_path();
+        core::hint::cold_path();
         self.load_unaligned::<T>(vm_addr)
     }
 
@@ -713,7 +712,7 @@ impl MemoryMapping {
             }
         }
         // The aligned regions are the common case.
-        std::hint::cold_path();
+        core::hint::cold_path();
         self.store_unaligned(value, vm_addr)
     }
 
@@ -803,7 +802,7 @@ impl MemoryMapping {
             }
         }
         // The aligned regions are the common case.
-        std::hint::cold_path();
+        core::hint::cold_path();
         // The unaligned regions may follow the last aligned region in its slot.
         self.find_unaligned_region(vm_addr).or(aligned)
     }

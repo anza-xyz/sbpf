@@ -55,7 +55,7 @@ fn bench_backends(
         });
     };
     bench("interpreter", ExecutionMode::Interpreted, &mut call_frames);
-    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+    #[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
     {
         executable.jit_compile().unwrap();
         bench("jit", ExecutionMode::Jit, &mut []);

@@ -24,6 +24,22 @@ jobs:
       - run: rustup update --no-self-update
       - run: find . -name Cargo.toml | xargs -I'Cargo.toml' cargo fmt --all --manifest-path Cargo.toml -- --check
 
+  no-std:
+    name: no_std
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-Dwarnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: rustup update --no-self-update
+      - run: rustup target add wasm32v1-none
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # 2.90.19
+        with:
+          tool: cargo-hack
+      # The crate is its own dev-dependency, which would enable the default features again.
+      # NOTE: command below modifies `Cargo.toml` files, so run last.
+      - run: cargo hack --remove-dev-deps check --no-default-features --target wasm32v1-none
+
   clippy:
     name: Clippy
     runs-on: ${{ matrix.os }}
@@ -129,6 +145,7 @@ jobs:
     name: CI Status
     needs:
       - fmt
+      - no-std
       - clippy
       - test
       - coverage
