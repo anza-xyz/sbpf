@@ -57,7 +57,7 @@ static SUPPORTING_CODE: [LazyLock<SupportingCode>; 5] = [
 
 impl SupportingCode {
     /// How much memory we need for the supports. Increase as needed.
-    const LEN: usize = 256 * 1024;
+    const LEN: usize = 16 * 1024;
 
     /// The supporting code for the SBPF `version`.
     pub(in crate::codegen) fn get(version: SBPFVersion) -> &'static SupportingCode {
