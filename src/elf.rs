@@ -19,22 +19,31 @@ use crate::{
     },
     error::EbpfError,
     memory_region::MemoryRegion,
-    program::{BuiltinProgram, FunctionRegistry, JitProgram, SBPFVersion},
+    program::{BuiltinProgram, FunctionRegistry, SBPFVersion},
     verifier::Verifier,
     vm::{Config, ContextObject},
 };
 
-use byteorder::{ByteOrder, LittleEndian};
-use std::{
+use alloc::{
     collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use byteorder::{ByteOrder, LittleEndian};
+use core::{
     fmt::Debug,
     mem::{self, offset_of},
     ops::Range,
     str,
 };
 
+#[cfg(feature = "std")]
+use crate::program::JitProgram;
+
 #[cfg(not(feature = "shuttle-test"))]
-use std::sync::Arc;
+use alloc::sync::Arc;
 
 #[cfg(feature = "shuttle-test")]
 use shuttle::sync::Arc;
@@ -121,7 +130,7 @@ impl ElfError {
     ///
     /// This is sound only because of the `#[repr(u64)]` attribute on the enum.
     pub fn discriminant(&self) -> u64 {
-        unsafe { *std::ptr::addr_of!(*self).cast::<u64>() }
+        unsafe { *core::ptr::addr_of!(*self).cast::<u64>() }
     }
 }
 
@@ -155,9 +164,7 @@ fn get_section(elf: &Elf64, name: &[u8]) -> Result<Elf64Shdr, ElfError> {
     }
 
     Err(ElfError::SectionNotFound(
-        std::str::from_utf8(name)
-            .unwrap_or("UTF-8 error")
-            .to_string(),
+        str::from_utf8(name).unwrap_or("UTF-8 error").to_string(),
     ))
 }
 
@@ -294,6 +301,7 @@ pub struct Executable<C: ContextObject> {
     /// Loader built-in program
     loader: Arc<BuiltinProgram<C>>,
     /// Compiled program and argument
+    #[cfg(feature = "std")]
     pub(crate) compiled_program: std::sync::Mutex<Option<Arc<JitProgram>>>,
 }
 
@@ -304,15 +312,18 @@ impl<C: PartialEq + ContextObject> PartialEq for Executable<C> {
             && self.text_section_vaddr == other.text_section_vaddr
             && self.text_section_range == other.text_section_range
             && self.entry_pc == other.entry_pc
-            && {
-                // In order to avoid a deadlock comparing self with self, we gotta make sure
-                // that we clone at least one Arc out of the lock before comparing...
-                let other = other.get_compiled_program();
-                let this = self
-                    .compiled_program
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                *this == other
+            && cfg_select! {
+                feature = "std" => {{
+                    // In order to avoid a deadlock comparing self with self, we gotta make sure
+                    // that we clone at least one Arc out of the lock before comparing...
+                    let other = other.get_compiled_program();
+                    let this = self
+                        .compiled_program
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *this == other
+                }}
+                _ => true,
             }
             && (Arc::ptr_eq(&self.loader, &other.loader) || *self.loader == *other.loader)
             && self.function_registry == other.function_registry
@@ -398,6 +409,7 @@ impl<C: ContextObject> Executable<C> {
     ///
     /// This function will not block the calling thread even if there is a concurrent ongoing call
     /// to [`Self::jit_compile`].
+    #[cfg(feature = "std")]
     pub fn get_compiled_program(&self) -> Option<Arc<JitProgram>> {
         let guard = self
             .compiled_program
@@ -422,6 +434,7 @@ impl<C: ContextObject> Executable<C> {
     /// Note that the results can be unpredictable in presence of concurrent ongoing calls to
     /// [`Self::jit_compile`]: based on exact execution ordering this function may take out the
     /// previous program (or `None`) that shorly afterwards gets replaced by a compiled program.
+    #[cfg(feature = "std")]
     pub fn take_compiled_program(&self) -> Option<Arc<JitProgram>> {
         let mut guard = self
             .compiled_program
@@ -473,6 +486,7 @@ impl<C: ContextObject> Executable<C> {
             entry_pc,
             function_registry,
             loader,
+            #[cfg(feature = "std")]
             compiled_program: None.into(),
         })
     }
@@ -630,6 +644,7 @@ impl<C: ContextObject> Executable<C> {
             entry_pc,
             function_registry,
             loader,
+            #[cfg(feature = "std")]
             compiled_program: None.into(),
         })
     }
@@ -641,8 +656,8 @@ impl<C: ContextObject> Executable<C> {
     fn parse_debug_labels(
         elf_bytes: &[u8],
         file_header: &Elf64Ehdr,
-        file_header_range: std::ops::Range<usize>,
-        program_header_table_range: std::ops::Range<usize>,
+        file_header_range: Range<usize>,
+        program_header_table_range: Range<usize>,
         bytecode_header: &Elf64Phdr,
     ) -> Result<FunctionRegistry<usize>, ElfParserError> {
         use crate::elf_parser::{
@@ -789,6 +804,7 @@ impl<C: ContextObject> Executable<C> {
             entry_pc,
             function_registry,
             loader,
+            #[cfg(feature = "std")]
             compiled_program: None.into(),
         })
     }
@@ -808,8 +824,11 @@ impl<C: ContextObject> Executable<C> {
             .saturating_add(self.function_registry.mem_size());
 
         // compiled programs
-        let prog = self.compiled_program.lock().unwrap_or_else(|e| e.into_inner());
-        total = total.saturating_add(prog.as_ref().map_or(0, |program| program.mem_size()));
+        #[cfg(feature = "std")]
+        {
+            let prog = self.compiled_program.lock().unwrap_or_else(|e| e.into_inner());
+            total = total.saturating_add(prog.as_ref().map_or(0, |program| program.mem_size()));
+        }
 
         total
     }
@@ -1215,6 +1234,7 @@ impl<C: ContextObject> Executable<C> {
         Ok(())
     }
 
+    #[cfg(feature = "std")]
     #[allow(dead_code)]
     fn dump_data(name: &str, prog: &[u8]) {
         let mut eight_bytes: Vec<u8> = Vec::new();

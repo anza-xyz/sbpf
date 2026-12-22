@@ -3,13 +3,21 @@
 #[cfg(feature = "shuttle-test")]
 use shuttle::rand;
 
+#[cfg(not(feature = "std"))]
+use alloc::collections::btree_map::{BTreeMap, Entry};
 use {
     crate::{
         ebpf,
         elf::ElfError,
+        vm::{Config, ContextObject, EncryptedHostAddressToEbpfVm},
+    },
+    alloc::{boxed::Box, vec::Vec},
+};
+#[cfg(feature = "std")]
+use {
+    crate::{
         error::EbpfError,
         memory_management::{get_system_page_size, round_to_page_size, Mapping, Read, ReadExecute},
-        vm::{Config, ContextObject, EncryptedHostAddressToEbpfVm},
     },
     rand::{thread_rng, Rng},
     std::collections::{hash_map::Entry, HashMap},
@@ -132,29 +140,38 @@ impl SBPFVersion {
     }
 }
 
+/// This map does not further hash the keys (which already are hashes), and instead randomizes
+/// them somewhat to avoid malicious exploitation of big-O factors in hashmaps.
+#[cfg(feature = "std")]
+type FunctionMap<T> = HashMap<u32, (Vec<u8>, T), KeyHasherRandomState>;
+/// There is no source of randomness without `std`, so this uses an ordered map, which has no big-O
+/// factors to exploit. It also iterates in the same order on every host.
+#[cfg(not(feature = "std"))]
+type FunctionMap<T> = BTreeMap<u32, (Vec<u8>, T)>;
+
 /// Map suitable to hold user-generated sets of function symbols in an [`Executable`].
 ///
 /// [`Executable`]: crate::elf::Executable
 #[derive(Debug, PartialEq, Eq)]
 pub struct FunctionRegistry<T> {
-    /// This map does not further hash the keys (which already are hashes), and instead randomizes
-    /// them somewhat to avoid malicious exploitation of big-O factors in hashmaps.
-    map: HashMap<u32, (Vec<u8>, T), KeyHasherRandomState>,
+    map: FunctionMap<T>,
 }
 
 impl<T> Default for FunctionRegistry<T> {
     fn default() -> Self {
         Self {
-            map: HashMap::default(),
+            map: FunctionMap::default(),
         }
     }
 }
 
+#[cfg(feature = "std")]
 #[derive(Clone, Copy)]
 struct KeyHasherRandomState {
     multiplier: u64,
 }
 
+#[cfg(feature = "std")]
 impl Default for KeyHasherRandomState {
     fn default() -> Self {
         Self {
@@ -163,6 +180,7 @@ impl Default for KeyHasherRandomState {
     }
 }
 
+#[cfg(feature = "std")]
 impl BuildHasher for KeyHasherRandomState {
     type Hasher = KeyHasher;
     fn build_hasher(&self) -> KeyHasher {
@@ -173,11 +191,13 @@ impl BuildHasher for KeyHasherRandomState {
     }
 }
 
+#[cfg(feature = "std")]
 struct KeyHasher {
     multiplier: u64,
     hash: u64,
 }
 
+#[cfg(feature = "std")]
 impl Hasher for KeyHasher {
     fn finish(&self) -> u64 {
         self.hash
@@ -290,12 +310,12 @@ impl<T: Copy + PartialEq> FunctionRegistry<T> {
 
     /// Calculate memory size
     pub fn mem_size(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(self.map.values().fold(
+        core::mem::size_of::<Self>().saturating_add(self.map.values().fold(
             0,
             |state: usize, (name, value)| {
                 state.saturating_add(
-                    std::mem::size_of_val(value).saturating_add(
-                        std::mem::size_of_val(name).saturating_add(name.capacity()),
+                    core::mem::size_of_val(value).saturating_add(
+                        core::mem::size_of_val(name).saturating_add(name.capacity()),
                     ),
                 )
             },
@@ -304,6 +324,7 @@ impl<T: Copy + PartialEq> FunctionRegistry<T> {
 }
 
 /// A program that is in progress of being written out.
+#[cfg(feature = "std")]
 pub struct UnsealedJitProgram {
     /// Offsets to each BPF instruction's machine code within `text_section`.
     pc_section: Mapping,
@@ -311,6 +332,7 @@ pub struct UnsealedJitProgram {
     text_section: Mapping,
 }
 
+#[cfg(feature = "std")]
 impl UnsealedJitProgram {
     /// Allocate a program with `pc` zeroed entries in the pc section and room for `code_capacity`
     /// bytes of machine code, in pooled pages.
@@ -412,6 +434,7 @@ impl UnsealedJitProgram {
 /// A ready-to-execute JIT program.
 ///
 /// See [`UnsealedJitProgram::seal`].
+#[cfg(feature = "std")]
 pub struct JitProgram {
     /// Offset to each BPF instruction's machine code within `text_section`.
     pc_section: Mapping<Read>,
@@ -427,6 +450,7 @@ pub struct JitProgram {
     pub(crate) random_key: u32,
 }
 
+#[cfg(feature = "std")]
 impl JitProgram {
     /// Offset in `text_section` for each BPF instruction.
     #[inline]
@@ -457,12 +481,14 @@ impl JitProgram {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::fmt::Debug for JitProgram {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fmt.write_fmt(format_args!("JitProgram {:?}", self as *const _))
     }
 }
 
+#[cfg(feature = "std")]
 impl PartialEq for JitProgram {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self, other)
@@ -472,14 +498,14 @@ impl PartialEq for JitProgram {
 /// Syscall handler function (ContextObject is derived from VM)
 pub type BuiltinFunction<C> = fn(EncryptedHostAddressToEbpfVm<C>, u64, u64, u64, u64, u64);
 /// Re-export of the JIT compiler for the declare_builtin_function! macro
-#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
 pub type JitCompiler<'a, C> = crate::jit::JitCompiler<'a, C>;
 /// Re-export of the JIT compiler for the declare_builtin_function! macro
-#[cfg(not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")))]
+#[cfg(not(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64")))]
 pub struct JitCompiler<'a, C> {
-    _phantom: std::marker::PhantomData<&'a C>,
+    _phantom: core::marker::PhantomData<&'a C>,
 }
-#[cfg(not(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64")))]
+#[cfg(not(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64")))]
 impl<'a, C: ContextObject> JitCompiler<'a, C> {
     /// Dummy for declare_builtin_function!()
     #[allow(dead_code)]
@@ -542,9 +568,9 @@ impl<C: ContextObject> BuiltinProgram<C> {
 
     /// Calculate memory size
     pub fn mem_size(&self) -> usize {
-        std::mem::size_of::<Self>()
+        core::mem::size_of::<Self>()
             .saturating_add(if self.config.is_some() {
-                std::mem::size_of::<Config>()
+                core::mem::size_of::<Config>()
             } else {
                 0
             })
@@ -629,11 +655,11 @@ where
     }
 }
 
-impl<C: ContextObject> std::fmt::Debug for BuiltinProgram<C> {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> Result<(), std::fmt::Error> {
+impl<C: ContextObject> core::fmt::Debug for BuiltinProgram<C> {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> Result<(), core::fmt::Error> {
         f.debug_struct("BuiltinProgram")
             .field("registry", unsafe {
-                std::mem::transmute::<
+                core::mem::transmute::<
                     &FunctionRegistry<(BuiltinFunction<C>, BuiltinCodegen<C>)>,
                     &FunctionRegistry<(usize, usize)>,
                 >(&self.sparse_registry)
@@ -664,7 +690,7 @@ macro_rules! declare_builtin_function {
     ) => {
         $(#[$attr])*
         pub struct $name $(<$($generic_ident),+>)? (
-            $(std::marker::PhantomData<($($generic_ident,)+)>)?
+            $(core::marker::PhantomData<($($generic_ident,)+)>)?
         );
         impl $(<$($generic_ident : $generic_type),+>)?
             $crate::program::BuiltinFunctionDefinition<$ContextObject> for

@@ -1,6 +1,6 @@
 #![allow(clippy::literal_string_with_formatting_args)]
 #![allow(clippy::arithmetic_side_effects)]
-#![cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#![cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
 
 // Copyright 2020 Solana Maintainers <maintainers@solana.com>
 //
@@ -3737,7 +3737,7 @@ fn test_tcp_sack_nomatch() {
 
 // Fuzzy
 
-#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
 fn execute_generated_program(prog: &[u8]) -> bool {
     use solana_sbpf::vm::{CallFrame, ExecutionMode};
 
@@ -4591,7 +4591,7 @@ fn test_symbol_relocation() {
     );
 }
 
-#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
 #[test]
 fn test_jmp32_sbpfv0() {
     use solana_sbpf::vm::{CallFrame, ExecutionMode};
@@ -4729,7 +4729,7 @@ fn test_entrypoint_in_lddw() {
     );
 }
 
-#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
 #[test]
 fn test_parrot_compile_cached() {
     use solana_sbpf::vm::{CallFrame, ExecutionMode};
@@ -4768,7 +4768,7 @@ fn test_parrot_compile_cached() {
     }
 }
 
-#[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+#[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
 #[test]
 fn test_max_call_depth_zero() {
     use solana_sbpf::vm::{CallFrame, ExecutionMode};

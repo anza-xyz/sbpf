@@ -436,7 +436,7 @@ macro_rules! test_interpreter_and_jit {
             result_interpreter,
             $crate::error::ProgramResult::Err($crate::error::EbpfError::ExceededMaxInstructions)
         );
-        #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
+        #[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
         for parrot in [false, true] {
             let mode_name = if parrot { "parrot jit" } else { "jit" };
             context_object.remaining = original_budget;
