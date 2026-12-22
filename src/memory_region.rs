@@ -423,7 +423,10 @@ pub(crate) struct MappingHeader {
     max_call_depth: i64,
     stack_frame_size: i64,
     /// The length of [`MemoryMapping::regions`].
-    #[cfg_attr(not(target_arch = "x86_64"), expect(dead_code))]
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        expect(dead_code)
+    )]
     pub(crate) regions_len: usize,
     /// The number of aligned regions, and the index of the first unaligned region (if any).
     aligned_regions: usize,
