@@ -70,6 +70,8 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
     let memory = std::ptr::from_mut(vm.context().active_mapping()).cast();
     vm.memory_mapping = memory;
     let mut frame = Frame {
+        translate_load: host::translate_load::<C> as *const u8,
+        translate_store: host::translate_store::<C> as *const u8,
         vm: std::ptr::from_mut(vm).cast(),
         memory,
         exit: std::ptr::null(),
@@ -83,7 +85,6 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         jit_pc_section,
         code,
         call_dispatcher: host::call_dispatcher::<C>(version),
-        memory_functions: host::MemoryFunctions::<C>::get(),
         function_registry: std::ptr::from_ref(executable.get_function_registry()).cast(),
         calls_remaining: max_call_depth as u64,
         stack_frame_bump,
@@ -312,6 +313,10 @@ pub(super) use frame_disp;
 /// `[frame_disp!(DWORD field) + rbp]` depending on the field offset.
 #[repr(C, align(16))]
 pub(super) struct Frame {
+    /// [`host::translate_load`] for the [`ContextObject`] of the VM.
+    pub(super) translate_load: *const u8,
+    /// [`host::translate_store`] for the [`ContextObject`] of the VM.
+    pub(super) translate_store: *const u8,
     /// See [`FastStackAccess::k`].
     pub(super) stack_check_k: u64,
     /// See [`FastStackAccess::switch`].
@@ -342,8 +347,6 @@ pub(super) struct Frame {
     pub(super) code: *const u8,
     /// See [`host::call_dispatcher`].
     pub(super) call_dispatcher: *const u8,
-    /// See [`host::MemoryFunctions`].
-    pub(super) memory_functions: *const u8,
     /// The `FunctionRegistry<usize>` of the executable.
     pub(super) function_registry: *const u8,
     /// How many more internal calls there can be before `CallDepthExceeded`.
@@ -379,7 +382,7 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
         // `exit` jumps to `after_dispatch` from whatever depth of internal calls it's at.
         ; lea rdi, [ => after_dispatch ]
         ; mov [BYTE frame_disp!(exit) + rbp], rdi
-        ; mov rcx, [DWORD frame_disp!(DWORD vm) + rbp]
+        ; mov rcx, [BYTE frame_disp!(vm) + rbp]
         ;; for reg in Reg::ALL { load_bpf_register(out, reg) }
         // Faster to pop+call than call a stack slot.
         ; pop rcx

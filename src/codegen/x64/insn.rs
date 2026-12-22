@@ -5,6 +5,7 @@ use crate::codegen::generate::InterpreterGenerator;
 use crate::codegen::host::AccessSize;
 use crate::codegen::templates::AuxTemplate;
 use crate::codegen::SIG_INVALID_INSN;
+use crate::memory_region::AccessType;
 use supporting_code::{DivOp, Width};
 
 /// Set the flags for the comparison of the 64 bit operands.
@@ -584,27 +585,21 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
         {
             let size = AccessSize::of(op);
             let memory = &SupportingCode::get().memory;
-            let helper = match op & ebpf::BPF_CLS_MASK {
-                ebpf::BPF_LDX => memory.load(size, dst, src),
-                ebpf::BPF_ST => memory.store_imm(size, dst),
-                ebpf::BPF_STX => memory.store_reg(size, dst, src),
-                _ => unreachable!(),
-            };
             let fast_stack = !version.manual_stack_frame_bump();
             match op & ebpf::BPF_CLS_MASK {
                 ebpf::BPF_LDX if fast_stack && src == Reg::FRAME_PTR => {
-                    stack_load(out, size, dst, helper)
+                    let translate = memory.translate(AccessType::Load, size, Reg::FRAME_PTR);
+                    stack_load(out, size, dst, translate)
                 }
                 ebpf::BPF_ST if fast_stack && dst == Reg::FRAME_PTR => {
-                    stack_store(out, size, None, helper)
+                    let translate = memory.translate(AccessType::Store, size, Reg::FRAME_PTR);
+                    stack_store(out, size, None, translate)
                 }
                 ebpf::BPF_STX if fast_stack && dst == Reg::FRAME_PTR => {
-                    stack_store(out, size, Some(src), helper)
+                    let translate = memory.translate(AccessType::Store, size, Reg::FRAME_PTR);
+                    stack_store(out, size, Some(src), translate)
                 }
-                _ => {
-                    load_next_insn_addr(out);
-                    invoke_support(out, helper);
-                }
+                class => translated_access(out, class, size, dst, src),
             }
         }
         ebpf::LD_1B_REG
@@ -622,14 +617,12 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             if version.move_memory_instruction_classes() =>
         {
             let size = AccessSize::of_v2_opcode(op);
-            let memory = &SupportingCode::get().memory;
-            let helper = match (op & ebpf::BPF_CLS_MASK, op & ebpf::BPF_X) {
-                (ebpf::BPF_ALU32_LOAD, _) => memory.load(size, dst, src),
-                (_, ebpf::BPF_K) => memory.store_imm(size, dst),
-                (_, _) => memory.store_reg(size, dst, src),
+            let class = match (op & ebpf::BPF_CLS_MASK, op & ebpf::BPF_X) {
+                (ebpf::BPF_ALU32_LOAD, _) => ebpf::BPF_LDX,
+                (_, ebpf::BPF_K) => ebpf::BPF_ST,
+                (_, _) => ebpf::BPF_STX,
             };
-            load_next_insn_addr(out);
-            invoke_support(out, helper);
+            translated_access(out, class, size, dst, src);
         }
 
         _ => invalid_insn(out),
@@ -749,13 +742,14 @@ pub(in crate::codegen) fn interpreter_dispatch(out: &mut InterpreterGenerator) {
 
 /// Load `size` bytes at `r10` plus offset into `dst`.
 ///
-/// Calls the `fallback` support function to handle the access when `FastStackAccess` is not
-/// applicable.
+/// Translates the address with
+/// [`MemoryHelpers::translate`](supporting_code::MemoryHelpers::translate) when
+/// `FastStackAccess` is not applicable.
 pub(super) fn stack_load<G: Generator + ?Sized>(
     out: &mut G,
     size: AccessSize,
     dst: Reg,
-    fallback: u32,
+    translate: u32,
 ) {
     assert!(dst != Reg::FRAME_PTR);
     let [slow, done] = std::array::from_fn(|_| out.new_dynamic_label());
@@ -775,55 +769,118 @@ pub(super) fn stack_load<G: Generator + ?Sized>(
     x64asm!(out
         ; jmp BYTE =>done
         ; =>slow
-        ;; invoke_support(out, fallback)
+        ; push RINSN
+        ; mov eax, DWORD translate as i32
+        ; call rax
+        ;; size.load_from_rax(out, dst)
+        ; pop RINSN
         ; =>done
     );
 }
 
 /// Store `size` bytes of `src` (or of the immediate) at `r10` plus offset.
 ///
-/// Calls the `fallback` support function to handle the access when `FastStackAccess` is not
-/// applicable.
+/// Translates the address with
+/// [`MemoryHelpers::translate`](supporting_code::MemoryHelpers::translate) when `FastStackAccess`
+/// is not applicable.
 pub(super) fn stack_store<G: Generator + ?Sized>(
     out: &mut G,
     size: AccessSize,
     src: Option<Reg>,
-    fallback: u32,
+    translate: u32,
 ) {
-    let [slow, done] = std::array::from_fn(|_| out.new_dynamic_label());
+    let [slow, store, done] = std::array::from_fn(|_| out.new_dynamic_label());
     load_next_insn_addr(out);
     x64asm!(out
-        // Every other register holds something, so `RINSN` makes room for the address.
+        ;;  const { assert!(RINSN == RAX) }
         ; push RINSN
         ; movsx RINSN, WORD [RTEMP - 6]
         ; add RINSN, [BYTE frame_disp!(stack_check) + rbp]
         ; js BYTE =>slow
         ; add RINSN, [BYTE frame_disp!(stack_base) + rbp]
-    );
-    let value = match (src, size) {
-        (Some(src), _) => u8::from(src),
-        (None, AccessSize::DW) => {
-            x64asm!(out; movsxd RTEMP, DWORD [RTEMP - 4]);
-            RTEMP
+        ; =>store
+        ;;  match src {
+            Some(src) => size.store_to_rax(out, u8::from(src)),
+            None => size.store_insn_immediate_to_rax(out),
         }
-        (None, _) => {
-            x64asm!(out; mov WTEMP, DWORD [RTEMP - 4]);
-            RTEMP
-        }
-    };
-    match size {
-        AccessSize::B => x64asm!(out; mov BYTE [RINSN], Rb(value)),
-        AccessSize::H => x64asm!(out; mov WORD [RINSN], Rw(value)),
-        AccessSize::W => x64asm!(out; mov DWORD [RINSN], Rd(value)),
-        AccessSize::DW => x64asm!(out; mov QWORD [RINSN], Rq(value)),
-    }
-    x64asm!(out
         ; pop RINSN
         ; jmp BYTE =>done
         ; =>slow
-        ;; invoke_pushed_support(out, fallback)
+        ; mov eax, DWORD translate as i32
+        ; call rax
+        ; jmp BYTE =>store
         ; =>done
     );
+}
+
+/// The load or store of `class` (`BPF_LDX`, `BPF_ST` or `BPF_STX`), translating the guest
+/// VM address with [`MemoryHelpers::translate`](supporting_code::MemoryHelpers::translate).
+fn translated_access<G: Generator + ?Sized>(
+    out: &mut G,
+    class: u8,
+    size: AccessSize,
+    dst: Reg,
+    src: Reg,
+) {
+    let (address, access_type) = match class {
+        ebpf::BPF_LDX => (src, AccessType::Load),
+        _ => (dst, AccessType::Store),
+    };
+    let translate = SupportingCode::get()
+        .memory
+        .translate(access_type, size, address);
+    load_next_insn_addr(out);
+    x64asm!(out
+        ; push RINSN
+        ; mov eax, DWORD translate as i32
+        ; call rax
+        ;;  match class {
+            ebpf::BPF_LDX => size.load_from_rax(out, dst),
+            ebpf::BPF_STX => size.store_to_rax(out, u8::from(src)),
+            _ => size.store_insn_immediate_to_rax(out),
+        }
+        ; pop RINSN
+    );
+}
+
+impl AccessSize {
+    /// Load the bytes at the host address in `rax` into `dst`, zero-extended.
+    ///
+    /// `rax` is hardcoded to avoid full SIB-byte-and-displacement encoding.
+    fn load_from_rax<G: Generator + ?Sized>(self, out: &mut G, dst: Reg) {
+        match self {
+            Self::B => x64asm!(out; movzx Rd(dst), BYTE [rax]),
+            Self::H => x64asm!(out; movzx Rd(dst), WORD [rax]),
+            Self::W => x64asm!(out; mov Rd(dst), DWORD [rax]),
+            Self::DW => x64asm!(out; mov Rq(dst), QWORD [rax]),
+        }
+    }
+
+    /// Store the bytes of the machine register `value` into the host address in `rax`.
+    ///
+    /// `rax` is hardcoded to avoid full SIB-byte-and-displacement encoding.
+    fn store_to_rax<G: Generator + ?Sized>(self, out: &mut G, value: u8) {
+        match self {
+            Self::B => x64asm!(out; mov BYTE [rax], Rb(value)),
+            Self::H => x64asm!(out; mov WORD [rax], Rw(value)),
+            Self::W => x64asm!(out; mov DWORD [rax], Rd(value)),
+            Self::DW => x64asm!(out; mov QWORD [rax], Rq(value)),
+        }
+    }
+
+    /// Store the immediate of the instruction preceding the instruction addressed by `RTEMP` into
+    /// the host address in `rax`.
+    ///
+    /// Sign-extended for the 64-bit stores, as the rest store its low bytes.
+    ///
+    /// Clobbers `RTEMP`.
+    fn store_insn_immediate_to_rax<G: Generator + ?Sized>(self, out: &mut G) {
+        match self {
+            Self::DW => x64asm!(out; movsxd RTEMP, DWORD [RTEMP - 4]),
+            Self::B | Self::H | Self::W => x64asm!(out; mov WTEMP, DWORD [RTEMP - 4]),
+        }
+        self.store_to_rax(out, RTEMP);
+    }
 }
 
 /// Load the address of the BPF instruction following the current one into `RTEMP`.
@@ -838,13 +895,8 @@ fn load_next_insn_addr<G: Generator + ?Sized>(out: &mut G) {
 fn invoke_support<G: Generator + ?Sized>(out: &mut G, support_addr: u32) {
     // Every other register holds something, so `RINSN` makes room for the target. The JIT code
     // does not need to be within reach of a 32-bit displacement from the supports.
-    x64asm!(out; push RINSN);
-    invoke_pushed_support(out, support_addr);
-}
-
-/// [`invoke_support`] after `RINSN` has been pushed.
-fn invoke_pushed_support<G: Generator + ?Sized>(out: &mut G, support_addr: u32) {
     x64asm!(out
+        ; push RINSN
         ; mov eax, DWORD support_addr as i32
         ; call rax
         ; pop RINSN

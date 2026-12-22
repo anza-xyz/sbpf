@@ -5,7 +5,7 @@ use crate::{
     ebpf,
     error::{EbpfError, ProgramResult, StableResult},
     program::SBPFVersion,
-    vm::{Config, ContextObject, EncryptedHostAddressToEbpfVm},
+    vm::{Config, ContextObject, EbpfVm, EncryptedHostAddressToEbpfVm},
 };
 use alloc::{
     alloc::{alloc, handle_alloc_error, Layout},
@@ -745,18 +745,10 @@ impl MemoryMapping {
             vm.with_vm(|vm| {
                 let len = mem::size_of::<T>() as u64;
                 debug_assert!(len <= mem::size_of::<u64>() as u64);
-                debug_assert!(vm.memory().header.initialized);
-                vm.program_result = match invoke_access_violation_handler_then_map(
-                    vm.context(),
-                    AccessType::Load,
-                    vm_addr,
-                    len,
-                ) {
-                    StableResult::Err(e) => ProgramResult::Err(e),
-                    StableResult::Ok(buf) => {
-                        ProgramResult::Ok(ptr::read_unaligned::<T>(buf.ptr().cast()).into())
-                    }
-                };
+                if let Some(buf) = Self::map_second_attempt(AccessType::Load, vm_addr, len, vm) {
+                    let value = ptr::read_unaligned::<T>(buf.ptr().cast());
+                    vm.program_result = ProgramResult::Ok(value.into());
+                }
             })
         }
     }
@@ -775,20 +767,35 @@ impl MemoryMapping {
             vm.with_vm(|vm| {
                 let len = mem::size_of::<T>() as u64;
                 debug_assert!(len <= mem::size_of::<u64>() as u64);
-                debug_assert!(vm.memory().header.initialized);
-                vm.program_result = match invoke_access_violation_handler_then_map(
-                    vm.context(),
-                    AccessType::Store,
-                    vm_addr,
-                    len,
-                ) {
-                    StableResult::Err(e) => ProgramResult::Err(e),
-                    StableResult::Ok(buf) => {
-                        ptr::write_unaligned::<T>(buf.ptr_mut().cast(), value);
-                        StableResult::Ok(0)
-                    }
-                };
+                if let Some(buf) = Self::map_second_attempt(AccessType::Store, vm_addr, len, vm) {
+                    ptr::write_unaligned::<T>(buf.ptr_mut().cast(), value);
+                    vm.program_result = ProgramResult::Ok(0);
+                }
             })
+        }
+    }
+
+    /// Invokes [`ContextObject::handle_access_violation`], then maps `len` bytes at the given
+    /// guest address.
+    ///
+    /// Returns `None` if the access is not allowed, with the error in `vm.program_result`.
+    ///
+    /// Must be called within [`EncryptedHostAddressToEbpfVm::with_vm`], which accounts for the
+    /// budget that the handler may consume.
+    #[inline]
+    pub(crate) fn map_second_attempt<C: ContextObject>(
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+        vm: &mut EbpfVm<C>,
+    ) -> Option<HostBuffer> {
+        debug_assert!(vm.memory().header.initialized);
+        match invoke_access_violation_handler_then_map(vm.context(), access_type, vm_addr, len) {
+            StableResult::Ok(buf) => Some(buf),
+            StableResult::Err(e) => {
+                vm.program_result = ProgramResult::Err(e);
+                None
+            }
         }
     }
 

@@ -188,16 +188,13 @@ fn register_slot(reg: Reg) -> i32 {
     i32::try_from(host::register_slot(reg)).unwrap()
 }
 
-/// Push the registers that a `sysv64` host function call would clobber.
+/// Push the BPF registers that a `sysv64` host function call would clobber.
 ///
 /// This does not save `RINSN` as `invoke_support` will spill and restore itself.
 ///
-/// Will leave the stack aligned for the call. Does not touch the registers or the flags.
+/// Leaves the stack aligned for the call if it was after an even number of pushes. Does not touch
+/// the registers or the flags.
 fn push_for_sysv64_call(out: &mut Asm) {
-    x64asm!(out
-        ; push RTEMP
-        ; push RMETER
-    );
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
             x64asm!(out; push Rq(reg));
@@ -214,10 +211,6 @@ fn pop_after_sysv64_call(out: &mut Asm) {
             x64asm!(out; pop Rq(reg));
         }
     }
-    x64asm!(out
-        ; pop RMETER
-        ; pop RTEMP
-    );
 }
 
 /// Whether a `sysv64` call clobbers the hardware register backing BPF `reg`.
@@ -225,30 +218,15 @@ fn is_clobbered_by_sysv64(reg: Reg) -> bool {
     BPF_SYSV64_CLOBBERED & 1 << u8::from(reg) != 0
 }
 
-/// Reload `reg` into `to` from stack slots spilled by [`push_for_sysv64_call`].
-///
-/// Stack pointer must be exactly as it was left by a preceding `push_for_sysv64_call`.
-/// This function can only operate on registers that are clobbered by sysv64 ABI.
-fn reload_pushed_for_sysv64_call(out: &mut Asm, to: u8, reg: Reg) {
-    assert!(is_clobbered_by_sysv64(reg));
-    let pushed_after = Reg::ALL
-        .iter()
-        // pushes are in order, offset from rsp has to be determined in reverse.
-        .rev()
-        .take_while(|&&r| r != reg)
-        .filter(|&&r| is_clobbered_by_sysv64(r));
-    let slot = i8::try_from(pushed_after.count().checked_mul(8).unwrap()).unwrap();
-    x64asm!(out; mov Rq(to), [BYTE slot + rsp]);
-}
-
-/// Like [`push_for_sysv64_call`], but spill the BPF registers into [`EbpfVm::registers`].
+/// Like pushing `RTEMP` and `RMETER` and then [`push_for_sysv64_call`], but spill the BPF registers
+/// into [`EbpfVm::registers`].
 ///
 /// Leaves the `EbpfVm` in `rax`.
 fn spill_for_sysv64_call(out: &mut Asm) {
     x64asm!(out
         ; push RTEMP
         ; push RMETER
-        ; mov rax, [DWORD frame_disp!(DWORD vm) + rbp]
+        ; mov rax, [BYTE frame_disp!(vm) + rbp]
     );
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
@@ -261,7 +239,7 @@ fn spill_for_sysv64_call(out: &mut Asm) {
 /// touch the flags or `rax`.
 fn reload_after_sysv64_call(out: &mut Asm) {
     // `RTEMP` is popped right after.
-    x64asm!(out; mov rcx, [DWORD frame_disp!(DWORD vm) + rbp]);
+    x64asm!(out; mov rcx, [BYTE frame_disp!(vm) + rbp]);
     for reg in Reg::ALL {
         if is_clobbered_by_sysv64(reg) {
             load_bpf_register(out, reg);
