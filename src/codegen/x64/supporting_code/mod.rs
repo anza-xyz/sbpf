@@ -22,9 +22,11 @@ use std::sync::LazyLock;
 pub(in crate::codegen) struct SupportingCode {
     /// `CALL_IMM`, except for the syscalls of the versions with `static_syscalls`.
     pub(super) call_imm: u32,
-    /// `CALL_REG`. One helper for each register containing the callee. They are all the same for
-    /// SBPFv0 and v1, which have the register in the immediate.
-    pub(super) callx: [u32; Reg::COUNT],
+    /// `CALL_REG`. Called through [`Frame::callx`](entry::Frame::callx).
+    ///
+    /// Expects the callee in `rax`, except for SBPFv0 and v1, which have the register in
+    /// the immediate.
+    pub(super) callx: u32,
     /// Syscall trampoline of the versions with `static_syscalls`.
     pub(super) syscall: Option<u32>,
     /// Append registers and the pc at `RTEMP` to `vm.register_trace`.

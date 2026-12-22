@@ -40,11 +40,11 @@ impl SupportingCode {
             }
             // For converting the meter back once the callee returns.
             ; push RTEMP
+            // Meter adjustments mirror the logic of the taken branch instruction.
+            ; sub RMETER, RTEMP
             ; mov RTEMP, rax
             ; add rax, [BYTE frame_disp!(text_section) + rbp]
-            // Meter adjustments mirror the logic of the taken branch instruction.
             ; add RMETER, rax
-            ; sub RMETER, [rsp]
             ; cmp QWORD [BYTE frame_disp!(jit_pc_section) + rbp], 0
             ; je =>interpreted
 
@@ -169,13 +169,29 @@ impl SupportingCode {
         start
     }
 
-    pub(super) fn callx(out: &mut Asm, base: u32, version: SBPFVersion) -> [u32; Reg::COUNT] {
-        const STUB_SIZE: usize = 8;
+    pub(super) fn callx(out: &mut Asm, base: u32, version: SBPFVersion) -> u32 {
         let common = out.new_dynamic_label();
+        let start = address(out, base, true);
+        x64asm!(out
+            ; =>common
+            ;; validate_meter(out)
+            ; sub rax, [BYTE frame_disp!(text_section_host_to_vm) + rbp]
+            ;; Self::internal_call(out, version, Callee::AbsoluteAddress)
+        );
+        if version.callx_uses_src_reg() || version.callx_uses_dst_reg() {
+            start
+        } else {
+            Self::callx_imm(out, base, common)
+        }
+    }
+
+    fn callx_imm(out: &mut Asm, base: u32, common: DynamicLabel) -> u32 {
+        // v0 and v1 store the register in the immediate field, so load the callee into `rax` with a
+        // table dispatch based on the register number.
+        const STUB_SIZE: usize = 8;
+        let invalid = out.new_dynamic_label();
         let stubs = address(out, base, true);
-        let mut callx = [0; Reg::COUNT];
         for reg in Reg::ALL {
-            callx[usize::from(reg.0)] = address(out, base, false);
             let stub_start = out.offset().0;
             x64asm!(out
                 ; mov rax, Rq(reg)
@@ -184,21 +200,7 @@ impl SupportingCode {
             );
             assert_eq!(out.offset().0.checked_sub(stub_start).unwrap(), STUB_SIZE);
         }
-        x64asm!(out
-            ; =>common
-            ;; validate_meter(out)
-            ; sub rax, [BYTE frame_disp!(text_section_host_to_vm) + rbp]
-            ;; Self::internal_call(out, version, Callee::AbsoluteAddress)
-        );
-
-        if version.callx_uses_src_reg() || version.callx_uses_dst_reg() {
-            return callx;
-        }
-
-        // v0 and v1 store the register in the immediate field.
-        // We have to do a table dispatch based on the register number.
         let start = address(out, base, true);
-        let invalid = out.new_dynamic_label();
         let stubs = i32::try_from(stubs as usize).expect("supports in the first 2 GiB");
         let last_register = (GPREG_MAP.len() as i32).checked_sub(1).unwrap();
         x64asm!(out
@@ -214,7 +216,7 @@ impl SupportingCode {
             ;; validate_meter(out)
             ;; terminate(out, SIG_INVALID_INSN)
         );
-        [start; Reg::COUNT]
+        start
     }
 
     /// Syscall trampoline of the versions with `static_syscalls`.
@@ -241,7 +243,7 @@ impl SupportingCode {
             ; sub RMETER, RTEMP
             ; shr RMETER, 3
             ;;  if !version.static_syscalls() {
-                x64asm!(out; mov rcx, [BYTE frame_disp!(function_registry) + rbp]);
+                x64asm!(out; mov rcx, [DWORD frame_disp!(DWORD function_registry) + rbp]);
             }
             ;; debug_assert_sysv64_call_stack_alignment(out)
             ; mov rax, [BYTE frame_disp!(call_dispatcher) + rbp]

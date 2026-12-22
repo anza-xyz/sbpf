@@ -52,7 +52,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
             )
         }
     };
-    let entry_point = SupportingCode::get(version).entry_point;
+    let supports = SupportingCode::get(version);
     let config = executable.get_config();
     let meter = initial_meter(bpf, vm);
     let (max_call_depth, stack_frame_size) = (config.max_call_depth, config.stack_frame_size);
@@ -97,6 +97,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
         code,
         call_dispatcher: host::call_dispatcher::<C>(version),
         function_registry: std::ptr::from_ref(executable.get_function_registry()).cast(),
+        callx: std::ptr::with_exposed_provenance(supports.callx as usize),
         calls_remaining: max_call_depth as u64,
         stack_frame_bump,
         stack_check,
@@ -160,7 +161,7 @@ pub(in crate::codegen) fn enter<C: ContextObject>(
             "call r8",
             "pop rbx",
             inout("rsi") &raw mut frame => r0,
-            inout("r8") entry_point => _,
+            inout("r8") supports.entry_point => _,
             inout("rax") insn => exit_code,
             inout("rcx") start_addr => last_pc_address,
             inout("rdx") meter => remaining,
@@ -332,6 +333,8 @@ pub(super) struct Frame {
     pub(super) stack_check_k: u64,
     /// See [`FastStackAccess::switch`].
     pub(super) stack_check_switch: u64,
+    /// The `FunctionRegistry<usize>` of the executable.
+    pub(super) function_registry: *const u8,
     /// The [`EbpfVm`].
     pub(super) vm: *mut u8,
     /// The regions of [`EbpfVm::memory_mapping`], which its header precedes by
@@ -359,8 +362,8 @@ pub(super) struct Frame {
     pub(super) code: *const u8,
     /// See [`host::call_dispatcher`].
     pub(super) call_dispatcher: *const u8,
-    /// The `FunctionRegistry<usize>` of the executable.
-    pub(super) function_registry: *const u8,
+    /// [`SupportingCode::callx`] appropriate for the version.
+    pub(super) callx: *const u8,
     /// How many more internal calls there can be before `CallDepthExceeded`.
     pub(super) calls_remaining: u64,
     /// How much a call moves the frame pointer by.

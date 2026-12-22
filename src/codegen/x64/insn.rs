@@ -509,11 +509,18 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             load_next_insn_addr(out);
             out.meter_checked();
             let callee = if version.callx_uses_src_reg() {
-                src
+                Some(src)
+            } else if version.callx_uses_dst_reg() {
+                Some(dst)
             } else {
-                dst
+                None
             };
-            invoke_support(out, supports.callx[usize::from(callee.0)]);
+            x64asm!(out
+                ; push RINSN
+                ;; if let Some(callee) = callee { x64asm!(out; mov rax, Rq(callee)) }
+                ; call QWORD [BYTE frame_disp!(callx) + rbp]
+                ; pop RINSN
+            );
         }
         ebpf::EXIT => {
             load_next_insn_addr(out);
