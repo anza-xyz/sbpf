@@ -3735,6 +3735,24 @@ fn test_tcp_sack_nomatch() {
     );
 }
 
+#[test]
+fn test_register_trace_comparison() {
+    let trace = &[[0; 12], [1; 12]];
+    let prefix = &trace[..1];
+    let ok = &ProgramResult::Ok(0);
+    let err = &ProgramResult::Err(EbpfError::UnsupportedInstruction);
+    let limit = &ProgramResult::Err(EbpfError::ExceededMaxInstructions);
+
+    assert!(compare_register_trace(trace, trace, ok, ok));
+    assert!(!compare_register_trace(prefix, trace, ok, ok));
+    assert!(!compare_register_trace(prefix, trace, err, err));
+    assert!(!compare_register_trace(prefix, trace, limit, ok));
+    assert!(!compare_register_trace(prefix, trace, ok, limit));
+    assert!(compare_register_trace(prefix, trace, limit, limit));
+    assert!(!compare_register_trace(trace, prefix, limit, limit));
+    assert!(!compare_register_trace(&trace[1..], trace, limit, limit));
+}
+
 // Fuzzy
 
 #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
@@ -3795,7 +3813,12 @@ fn execute_generated_program(prog: &[u8]) -> bool {
         vm.execute_program(&executable, &mut ExecutionMode::Jit, &mut []);
     let trace_jit = &vm.register_trace;
     if format!("{result_interpreter:?}") != format!("{result_jit:?}")
-        || !compare_register_trace(&trace_interpreter, trace_jit)
+        || !compare_register_trace(
+            &trace_interpreter,
+            trace_jit,
+            &result_interpreter,
+            &result_jit,
+        )
     {
         let analysis =
             solana_sbpf::static_analysis::Analysis::from_executable(&executable).unwrap();

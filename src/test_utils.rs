@@ -96,15 +96,20 @@ impl TestContextObject {
 
 /// Compares an interpreter trace and a JIT trace.
 ///
-/// The log of the JIT can be longer because it only validates the instruction meter at branches.
+/// The JIT may trace past the budget before its next instruction meter check.
 pub fn compare_register_trace(
     interpreter: &[RegisterTraceEntry],
-    mut jit: &[RegisterTraceEntry],
+    jit: &[RegisterTraceEntry],
+    interpreter_result: &ProgramResult,
+    jit_result: &ProgramResult,
 ) -> bool {
-    if jit.len() > interpreter.len() {
-        jit = &jit[0..interpreter.len()];
+    match (interpreter_result, jit_result) {
+        (
+            ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+            ProgramResult::Err(EbpfError::ExceededMaxInstructions),
+        ) => jit.starts_with(interpreter),
+        _ => interpreter == jit,
     }
-    interpreter == jit
 }
 
 /// Convenience value to pass to the `test_interpreter_and_jit*` macros to indicate no input.
@@ -502,7 +507,7 @@ macro_rules! test_interpreter_and_jit {
                             diverged = true;
                         }
                     }
-                    if !compare_register_trace(&_trace_interpreter, trace_jit) {
+                    if !compare_register_trace(&_trace_interpreter, trace_jit, &result_interpreter, &result_jit) {
                         println!("[{mode_name}] register trace diverged");
                         let analysis = Analysis::from_executable(&$executable).unwrap();
                         for trace in [&_trace_interpreter, trace_jit] {
@@ -566,7 +571,7 @@ macro_rules! test_interpreter_and_jit {
                     diverged = true;
                 }
             }
-            if !compare_register_trace(&_trace_interpreter, &parrot.register_trace) {
+            if !compare_register_trace(&_trace_interpreter, &parrot.register_trace, &result_interpreter, &result_parrot) {
                 println!("[{mode_name}] register trace diverged");
                 let analysis = Analysis::from_executable(&$executable).unwrap();
                 for trace in [&_trace_interpreter, &parrot.register_trace] {
