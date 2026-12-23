@@ -170,7 +170,8 @@ impl MemoryHelpers {
             ; lea rsi, [BYTE SYSV64_STACK_ALLOCATION + rsp]
             ; mov r8, [BYTE frame_disp!(vm) + rbp]
             ;; debug_assert_sysv64_call_stack_alignment(out)
-            ; call QWORD [DWORD host_function_disp + rbp]
+            ; mov rax, [DWORD host_function_disp + rbp]
+            ; call rax
             ; cmp dl, HostCallStatus::Ok as i8
             ;; pop_after_sysv64_call(out)
             ; pop rcx
