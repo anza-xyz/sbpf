@@ -9,7 +9,7 @@ use std::convert::TryFrom;
 
 /// Every template reserves this many relocations, so keep it at the maximum that any template
 /// needs (`templates_fit_max_relocations` checks both directions).
-pub(in crate::codegen) const MAX_RELOCATIONS: usize = if cfg!(feature = "tracer") { 5 } else { 4 };
+pub(in crate::codegen) const MAX_RELOCATIONS: usize = if cfg!(feature = "tracer") { 6 } else { 4 };
 
 pub(in crate::codegen) const MAX_JIT_TEMPLATE_SIZE: usize =
     if cfg!(feature = "tracer") { 64 } else { 48 };
@@ -27,8 +27,13 @@ pub(in crate::codegen) enum TemplateRelocationKind {
     TakenBranch,
     /// `jmp ->sig_invalid_insn`.
     SigInvalidInsn,
+    /// `jz ->sig_divide_by_zero`.
+    SigDivideByZero,
     /// `jmp ->sig_meter_exceeded`.
     SigMeterExceeded,
+    /// `call ->supports + offset`, where `offset` is that of a routine from
+    /// [`SupportingCode`](super::SupportingCode), and so relative to the start of the output.
+    Support,
 }
 
 /// A relocation that can only be resolved once the template is instantiated for a specific eBPF
@@ -46,8 +51,10 @@ impl TemplateRelocationKind {
     pub(in crate::codegen) fn of_global(name: &str) -> Self {
         match name {
             "template_taken_branch" => Self::TakenBranch,
+            "supports" => Self::Support,
             _ => match IslandEntry::of_global(name) {
                 Some(IslandEntry::SigInvalidInsn) => Self::SigInvalidInsn,
+                Some(IslandEntry::SigDivideByZero) => Self::SigDivideByZero,
                 Some(IslandEntry::SigMeterExceeded) => Self::SigMeterExceeded,
                 Some(IslandEntry::InvalidCallTarget) | None => {
                     panic!("global reference to an unknown symbol {}", name)
@@ -75,7 +82,9 @@ impl TemplateRelocation {
         let relative = match kind {
             TemplateRelocationKind::TakenBranch
             | TemplateRelocationKind::SigInvalidInsn
-            | TemplateRelocationKind::SigMeterExceeded => true,
+            | TemplateRelocationKind::SigDivideByZero
+            | TemplateRelocationKind::SigMeterExceeded
+            | TemplateRelocationKind::Support => true,
             TemplateRelocationKind::InsnOffset => false,
         };
         assert!(
@@ -140,10 +149,15 @@ impl TemplateRelocation {
                 (at.island[IslandEntry::SigInvalidInsn as usize] as i64)
                     .wrapping_sub(at.position as i64)
             }
+            TemplateRelocationKind::SigDivideByZero => {
+                (at.island[IslandEntry::SigDivideByZero as usize] as i64)
+                    .wrapping_sub(at.position as i64)
+            }
             TemplateRelocationKind::SigMeterExceeded => {
                 (at.island[IslandEntry::SigMeterExceeded as usize] as i64)
                     .wrapping_sub(at.position as i64)
             }
+            TemplateRelocationKind::Support => (at.position as i64).wrapping_neg(),
         };
         add_to_field(template, out, usize::from(self.field), target);
     }
