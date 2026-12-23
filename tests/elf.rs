@@ -2,17 +2,20 @@
 
 use byteorder::{ByteOrder, LittleEndian};
 use solana_sbpf::{
+    aligned_memory::AlignedMemory,
     assert_error, ebpf,
-    elf::{ElfError, Executable},
+    elf::{load_and_verify, ElfError, Executable, VerifiedElf},
     elf_parser::{
         consts::{ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_NONE, EM_BPF, ET_REL},
         types::{Elf64Ehdr, Elf64Phdr, Elf64Shdr},
         Elf64, ElfParserError, DEBUG_SYMBOL_NAME_LENGTH_MAXIMUM, SECTION_NAME_LENGTH_MAXIMUM,
     },
+    error::EbpfError,
     memory_region::{AccessType, MemoryMapping, MemoryRegion},
     program::{BuiltinFunctionDefinition, BuiltinProgram, FunctionRegistry, SBPFVersion},
     test_syscalls,
     test_utils::TestContextObject,
+    verifier::RequisiteVerifier,
     vm::Config,
 };
 use std::{fs::File, io::Read, sync::Arc};
@@ -653,4 +656,249 @@ fn test_long_dynamic_symbol_name() {
         ElfExecutable::load(&elf_bytes, loader_with_labels()),
         "UnknownSymbol"
     );
+}
+
+#[test]
+fn test_parse_file_header_unaligned() {
+    let header_len = std::mem::size_of::<Elf64Ehdr>();
+    let header_align = std::mem::align_of::<u64>();
+
+    let header_bytes = (0..header_len as u8).collect::<Vec<_>>();
+
+    // Fail - Truncated header
+    let err = Elf64::parse_file_header(&header_bytes[..header_len - 1]).unwrap_err();
+    assert_eq!(err, ElfParserError::OutOfBounds);
+
+    // Set up our initial, aligned buffer.
+    let mut buffer = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(header_len + header_align);
+    buffer.as_slice_mut()[..header_len].copy_from_slice(&header_bytes);
+    let expected_header = Elf64::parse_file_header(buffer.as_slice())
+        .unwrap()
+        .1
+        .clone();
+
+    // Success
+    for misalignment in 1..header_align {
+        buffer.as_slice_mut()[misalignment..header_len + misalignment]
+            .copy_from_slice(&header_bytes);
+        let bytes = &buffer.as_slice()[misalignment..];
+        let (_, header) = Elf64::parse_file_header(bytes).unwrap();
+        assert_eq!(header, &expected_header);
+        assert!(std::ptr::eq(header, bytes.as_ptr().cast()));
+    }
+}
+
+#[test]
+fn test_parse_program_header_unaligned() {
+    let header_len = std::mem::size_of::<Elf64Phdr>();
+    let table_len = 2 * header_len;
+    let header_align = std::mem::align_of::<u64>();
+
+    let table_bytes = (0..table_len as u8).collect::<Vec<_>>();
+
+    // Fail - Truncated table
+    let err = Elf64::slice_from_bytes::<Elf64Phdr>(&table_bytes[..table_len - 1], 0..table_len)
+        .unwrap_err();
+    assert_eq!(err, ElfParserError::OutOfBounds);
+
+    // Set up our initial, aligned buffer.
+    let mut buffer = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(table_len + header_align);
+    buffer.as_slice_mut()[..table_len].copy_from_slice(&table_bytes);
+    let expected_headers = Elf64::slice_from_bytes::<Elf64Phdr>(buffer.as_slice(), 0..table_len)
+        .unwrap()
+        .to_vec();
+    assert_eq!(expected_headers.len(), 2);
+
+    // Success
+    for misalignment in 1..header_align {
+        buffer.as_slice_mut()[misalignment..table_len + misalignment].copy_from_slice(&table_bytes);
+        let bytes = &buffer.as_slice()[misalignment..];
+        let headers = Elf64::slice_from_bytes::<Elf64Phdr>(bytes, 0..table_len).unwrap();
+        assert_eq!(headers, expected_headers.as_slice());
+        for (index, header) in headers.iter().enumerate() {
+            assert!(std::ptr::eq(
+                header,
+                bytes[index * header_len..].as_ptr().cast()
+            ));
+        }
+    }
+}
+
+#[test]
+fn test_load_with_strict_parser_unaligned() {
+    let elf_bytes = std::fs::read("tests/elfs/strict_header.so").expect("failed to read elf file");
+    let headers_len = std::mem::size_of::<Elf64Ehdr>() + 2 * std::mem::size_of::<Elf64Phdr>();
+    let header_align = std::mem::align_of::<u64>();
+
+    let mut buffer =
+        AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(elf_bytes.len() + header_align);
+    for loader in [loader(), loader_with_labels()] {
+        // Break the headers one byte at a time, then leave them intact.
+        for corrupted_offset in (0..headers_len).map(Some).chain([None]) {
+            let mut elf_bytes = elf_bytes.clone();
+            if let Some(offset) = corrupted_offset {
+                elf_bytes[offset] ^= 0xFF;
+            }
+            let mut load_at = |offset: usize| {
+                let range = offset..offset + elf_bytes.len();
+                buffer.as_slice_mut()[range.clone()].copy_from_slice(&elf_bytes);
+                ElfExecutable::load_with_strict_parser(&buffer.as_slice()[range], loader.clone())
+            };
+
+            let expected = load_at(0);
+            for misalignment in 1..header_align {
+                let result = load_at(misalignment);
+                match (&expected, &result) {
+                    (Ok(expected), Ok(result)) => {
+                        assert_eq!(expected.get_text_bytes(), result.get_text_bytes());
+                        assert_eq!(expected.get_ro_section(), result.get_ro_section());
+                        assert_eq!(
+                            expected.get_entrypoint_instruction_offset(),
+                            result.get_entrypoint_instruction_offset()
+                        );
+                        assert_eq!(
+                            expected.get_function_registry(),
+                            result.get_function_registry()
+                        );
+                    }
+                    _ => assert_eq!(expected.as_ref().err(), result.as_ref().err()),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_strict_parser_program_headers() {
+    let elf_bytes = std::fs::read("tests/elfs/strict_header.so").unwrap();
+    let e_phnum = std::mem::offset_of!(Elf64Ehdr, e_phnum);
+    let p_offset = std::mem::offset_of!(Elf64Phdr, p_offset);
+    let header_len = std::mem::size_of::<Elf64Phdr>();
+    let first_header = std::mem::size_of::<Elf64Ehdr>();
+    let second_header = first_header + header_len;
+    let load = |elf_bytes: &[u8]| ElfExecutable::load_with_strict_parser(elf_bytes, loader());
+
+    // Success - Rodata and bytecode
+    let executable = load(&elf_bytes).unwrap();
+    assert_eq!(executable.get_ro_section(), &elf_bytes[0xE8..0xF0]);
+    assert_eq!(executable.get_text_bytes().1, &elf_bytes[0xF0..0x120]);
+
+    // Success - Bytecode only
+    {
+        let mut elf_bytes = elf_bytes.clone();
+        elf_bytes[e_phnum] = 1;
+        elf_bytes.copy_within(second_header..second_header + header_len, first_header);
+        LittleEndian::write_u64(&mut elf_bytes[first_header + p_offset..], 0x78);
+        let executable = load(&elf_bytes).unwrap();
+        assert!(executable.get_ro_section().is_empty());
+        assert_eq!(executable.get_text_bytes().1, &elf_bytes[0x78..0xA8]);
+    }
+
+    // Fail - Spoofed e_phnum: only the rodata header is declared, but the
+    // bytecode header after it would be valid if it were read.
+    {
+        let mut elf_bytes = elf_bytes.clone();
+        elf_bytes[e_phnum] = 1;
+        LittleEndian::write_u64(&mut elf_bytes[first_header + p_offset..], 0x78);
+        LittleEndian::write_u64(&mut elf_bytes[second_header + p_offset..], 0x80);
+        let err = load(&elf_bytes).unwrap_err();
+        assert_eq!(err, ElfParserError::InvalidFileHeader);
+    }
+}
+
+#[test]
+fn test_load_and_verify() {
+    let new_loader = |config: Config| {
+        let mut loader = BuiltinProgram::new_loader(config);
+        test_syscalls::SyscallString::register(&mut loader, "log").unwrap();
+        test_syscalls::SyscallU64::register(&mut loader, "log_64").unwrap();
+        Arc::new(loader)
+    };
+    let loaders = [
+        loader(),
+        loader_with_labels(),
+        new_loader(Config {
+            reject_broken_elfs: true,
+            ..Config::default()
+        }),
+        new_loader(Config {
+            enabled_sbpf_versions: SBPFVersion::V3..=SBPFVersion::V4,
+            ..Config::default()
+        }),
+    ];
+
+    let max_misalignment = 37;
+    for entry in std::fs::read_dir("tests/elfs").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "so") {
+            continue;
+        }
+        let elf_bytes = std::fs::read(path).unwrap();
+
+        // Truncate the ELF. In the small ones, break the headers one byte at a
+        // time, and the rest one instruction at a time.
+        let mut variants = vec![elf_bytes.clone()];
+        for len in [
+            0,
+            63,
+            64,
+            120,
+            176,
+            elf_bytes.len() / 2,
+            elf_bytes.len() - 1,
+        ] {
+            variants.push(elf_bytes[..len.min(elf_bytes.len())].to_vec());
+        }
+        let corrupted_offsets = if elf_bytes.len() <= 4096 {
+            (0..elf_bytes.len().min(176))
+                .chain((176..elf_bytes.len()).step_by(ebpf::INSN_SIZE))
+                .collect()
+        } else {
+            vec![]
+        };
+        for offset in corrupted_offsets {
+            let mut variant = elf_bytes.clone();
+            variant[offset] ^= 0xFF;
+            variants.push(variant);
+        }
+
+        let mut buffer =
+            AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(elf_bytes.len() + max_misalignment);
+        for variant in &variants {
+            for misalignment in [0, 1, max_misalignment] {
+                let range = misalignment..misalignment + variant.len();
+                buffer.as_slice_mut()[range.clone()].copy_from_slice(variant);
+                let bytes = &buffer.as_slice()[range];
+                for loader in &loaders {
+                    let expected = ElfExecutable::load(bytes, loader.clone())
+                        .map_err(EbpfError::from)
+                        .and_then(|executable| {
+                            executable.verify::<RequisiteVerifier>()?;
+                            Ok(executable)
+                        });
+                    let result = load_and_verify::<RequisiteVerifier, _>(bytes, loader.clone())
+                        .map(VerifiedElf::into_executable);
+                    match (&expected, &result) {
+                        (Ok(expected), Ok(result)) => {
+                            assert_eq!(expected.get_sbpf_version(), result.get_sbpf_version());
+                            assert_eq!(expected.get_text_bytes(), result.get_text_bytes());
+                            assert_eq!(expected.get_ro_section(), result.get_ro_section());
+                            assert_eq!(
+                                expected.get_entrypoint_instruction_offset(),
+                                result.get_entrypoint_instruction_offset()
+                            );
+                            assert_eq!(
+                                expected.get_function_registry(),
+                                result.get_function_registry()
+                            );
+                        }
+                        _ => assert_eq!(
+                            format!("{:?}", expected.as_ref().err()),
+                            format!("{:?}", result.as_ref().err())
+                        ),
+                    }
+                }
+            }
+        }
+    }
 }

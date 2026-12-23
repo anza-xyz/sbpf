@@ -236,6 +236,90 @@ impl BpfRelocationType {
     }
 }
 
+/// The layout of an ELF that passed [`Executable::parse_strict`].
+struct StrictLayout<'a> {
+    file_header: &'a Elf64Ehdr,
+    file_header_range: Range<usize>,
+    program_header_table_range: Range<usize>,
+    bytecode_header: &'a Elf64Phdr,
+    ro_section_range: Range<usize>,
+    text_section_range: Range<usize>,
+    entry_pc: usize,
+}
+
+/// An ELF that passed [`load_and_verify`].
+///
+/// A strictly parsed ELF still borrows its bytes, and is only copied by
+/// [`Self::into_executable`].
+pub struct VerifiedElf<'a, C: ContextObject>(VerifiedElfInner<'a, C>);
+
+enum VerifiedElfInner<'a, C: ContextObject> {
+    Borrowed {
+        bytes: &'a [u8],
+        layout: StrictLayout<'a>,
+        sbpf_version: SBPFVersion,
+        loader: Arc<BuiltinProgram<C>>,
+    },
+    // Relocation already copied the ELF.
+    Owned(Executable<C>),
+}
+
+impl<C: ContextObject> VerifiedElf<'_, C> {
+    /// Converts into an executable, copying the ELF if it is still borrowed.
+    pub fn into_executable(self) -> Executable<C> {
+        match self.0 {
+            VerifiedElfInner::Borrowed {
+                bytes,
+                layout,
+                sbpf_version,
+                loader,
+            } => {
+                let mut executable = Executable::from_strict_layout(bytes, layout, loader);
+                executable.sbpf_version = sbpf_version;
+                executable
+            }
+            VerifiedElfInner::Owned(executable) => executable,
+        }
+    }
+}
+
+/// Loads and verifies an ELF, with the same result as [`Executable::load`]
+/// followed by [`Executable::verify`].
+///
+/// A strictly parsed ELF is checked in place, and is only copied if the result
+/// is converted with [`VerifiedElf::into_executable`].
+pub fn load_and_verify<V: Verifier, C: ContextObject>(
+    bytes: &[u8],
+    loader: Arc<BuiltinProgram<C>>,
+) -> Result<VerifiedElf<'_, C>, EbpfError> {
+    let sbpf_version = get_sbpf_version(bytes).map_err(ElfError::from)?;
+    let config = loader.get_config();
+    if !config.enabled_sbpf_versions.contains(&sbpf_version) {
+        return Err(ElfError::UnsupportedSBPFVersion.into());
+    }
+
+    if !sbpf_version.enable_stricter_elf_headers() {
+        let mut executable = Executable::load_with_lenient_parser(bytes, loader)?;
+        executable.sbpf_version = sbpf_version;
+        executable.verify::<V>()?;
+        return Ok(VerifiedElf(VerifiedElfInner::Owned(executable)));
+    }
+
+    let layout = Executable::<C>::parse_strict(bytes).map_err(ElfError::from)?;
+    V::verify(
+        &bytes[layout.text_section_range.clone()],
+        sbpf_version,
+        config,
+        loader.get_function_registry(),
+    )?;
+    Ok(VerifiedElf(VerifiedElfInner::Borrowed {
+        bytes,
+        layout,
+        sbpf_version,
+        loader,
+    }))
+}
+
 #[derive(Debug, PartialEq)]
 enum RoStorage {
     Reconstructed(Vec<u8>),
@@ -513,12 +597,15 @@ impl<C: ContextObject> Executable<C> {
         bytes: &[u8],
         loader: Arc<BuiltinProgram<C>>,
     ) -> Result<Self, ElfParserError> {
+        let layout = Self::parse_strict(bytes)?;
+        Ok(Self::from_strict_layout(bytes, layout, loader))
+    }
+
+    /// Checks an ELF against the strict ruleset, in place.
+    fn parse_strict(bytes: &[u8]) -> Result<StrictLayout<'_>, ElfParserError> {
         use crate::elf_parser::consts::{ELFMAG, EV_CURRENT, PF_R, PF_X, PT_LOAD};
 
-        let aligned_memory = AlignedMemory::<{ HOST_ALIGN }>::from_slice(bytes);
-        let elf_bytes = aligned_memory.as_slice();
-
-        let (file_header_range, file_header) = Elf64::parse_file_header(elf_bytes)?;
+        let (file_header_range, file_header) = Elf64::parse_file_header(bytes)?;
         let program_header_table_range = mem::size_of::<Elf64Ehdr>()
             ..mem::size_of::<Elf64Phdr>()
                 .saturating_mul(file_header.e_phnum as usize)
@@ -540,7 +627,7 @@ impl<C: ContextObject> Executable<C> {
             || file_header.e_ehsize != mem::size_of::<Elf64Ehdr>() as u16
             || file_header.e_phentsize != mem::size_of::<Elf64Phdr>() as u16
             || file_header.e_phnum == 0
-            || program_header_table_range.end > elf_bytes.len()
+            || program_header_table_range.end > bytes.len()
         // file_header.e_shentsize
         // file_header.e_shnum
         // file_header.e_shstrndx
@@ -553,31 +640,33 @@ impl<C: ContextObject> Executable<C> {
             (PF_X, ebpf::MM_BYTECODE_START), // byte code
         ];
         let program_header_table =
-            Elf64::slice_from_bytes::<Elf64Phdr>(elf_bytes, program_header_table_range.clone())?;
-        let mut expected_program_headers = EXPECTED_PROGRAM_HEADERS.iter();
-        let skip_rodata_program_header =
-            program_header_table[0].p_flags != EXPECTED_PROGRAM_HEADERS[0].0;
-        if skip_rodata_program_header {
+            Elf64::slice_from_bytes::<Elf64Phdr>(bytes, program_header_table_range.clone())?;
+        let (rodata_header, bytecode_header) = match program_header_table {
             // If the first program header is not marked as PF_R (readonly),
-            // then expect to start at the second program header instead.
-            expected_program_headers.next();
-        } else if file_header.e_phnum < 2 {
-            return Err(ElfParserError::InvalidFileHeader);
-        }
+            // then expect it to be the bytecode instead.
+            [first, ..] if first.p_flags != EXPECTED_PROGRAM_HEADERS[0].0 => (None, first),
+            [first, second, ..] => (Some(first), second),
+            _ => return Err(ElfParserError::InvalidFileHeader),
+        };
         let mut expected_offset = program_header_table_range.end as u64;
-        for (program_header, (p_flags, p_vaddr)) in
-            program_header_table.iter().zip(expected_program_headers)
-        {
+        let program_headers = rodata_header
+            .into_iter()
+            .zip(&EXPECTED_PROGRAM_HEADERS[..1])
+            .chain(core::iter::once((
+                bytecode_header,
+                &EXPECTED_PROGRAM_HEADERS[1],
+            )));
+        for (program_header, (p_flags, p_vaddr)) in program_headers {
             if program_header.p_type != PT_LOAD
                 || program_header.p_flags != *p_flags
                 || program_header.p_offset != expected_offset
-                || program_header.p_offset >= elf_bytes.len() as u64
+                || program_header.p_offset >= bytes.len() as u64
                 || program_header.p_offset.checked_rem(ebpf::INSN_SIZE as u64) != Some(0)
                 || program_header.p_vaddr != *p_vaddr
                 || program_header.p_paddr != *p_vaddr
                 || program_header.p_filesz != program_header.p_memsz
                 || program_header.p_filesz
-                    > (elf_bytes.len() as u64).saturating_sub(program_header.p_offset)
+                    > (bytes.len() as u64).saturating_sub(program_header.p_offset)
                 || program_header.p_filesz.checked_rem(ebpf::INSN_SIZE as u64) != Some(0)
                 || program_header.p_memsz >= ebpf::MM_REGION_SIZE
             {
@@ -586,18 +675,10 @@ impl<C: ContextObject> Executable<C> {
             expected_offset = expected_offset.saturating_add(program_header.p_filesz);
         }
 
-        let (ro_section_range, bytecode_header) = if skip_rodata_program_header {
-            (
-                program_header_table_range.end..program_header_table_range.end,
-                &program_header_table[0],
-            )
-        } else {
-            (
-                program_header_table[0].file_range().unwrap_or_default(),
-                &program_header_table[1],
-            )
-        };
-        let text_section_vaddr = bytecode_header.p_vaddr;
+        let ro_section_range = rodata_header.map_or(
+            program_header_table_range.end..program_header_table_range.end,
+            |rodata_header| rodata_header.file_range().unwrap_or_default(),
+        );
         let text_section_range = bytecode_header.file_range().unwrap_or_default();
 
         if !bytecode_header.vm_range().contains(
@@ -615,13 +696,42 @@ impl<C: ContextObject> Executable<C> {
             .checked_div(ebpf::INSN_SIZE as u64)
             .unwrap_or_default() as usize;
 
+        Ok(StrictLayout {
+            file_header,
+            file_header_range,
+            program_header_table_range,
+            bytecode_header,
+            ro_section_range,
+            text_section_range,
+            entry_pc,
+        })
+    }
+
+    /// Builds an executable from an ELF that passed [`Self::parse_strict`],
+    /// copying its bytes.
+    fn from_strict_layout(
+        bytes: &[u8],
+        layout: StrictLayout<'_>,
+        loader: Arc<BuiltinProgram<C>>,
+    ) -> Self {
+        let StrictLayout {
+            file_header,
+            file_header_range,
+            program_header_table_range,
+            bytecode_header,
+            ro_section_range,
+            text_section_range,
+            entry_pc,
+        } = layout;
+        let aligned_memory = AlignedMemory::<{ HOST_ALIGN }>::from_slice(bytes);
+
         let config = loader.get_config();
         // Labels are debug information, so anything that goes wrong while
         // collecting them leaves the executable without labels instead of
         // failing the load.
         let function_registry = if config.enable_symbol_and_section_labels {
             Self::parse_debug_labels(
-                elf_bytes,
+                aligned_memory.as_slice(),
                 file_header,
                 file_header_range,
                 program_header_table_range,
@@ -632,21 +742,21 @@ impl<C: ContextObject> Executable<C> {
             FunctionRegistry::<usize>::default()
         };
 
-        Ok(Self {
+        Self {
             sbpf_version: SBPFVersion::Reserved, // Is set in Self::load()
             ro_storage: RoStorage::Elf {
                 bytes: aligned_memory,
                 range: ro_section_range,
             },
             ro_section_vaddr: ebpf::MM_RODATA_START,
-            text_section_vaddr,
+            text_section_vaddr: bytecode_header.p_vaddr,
             text_section_range,
             entry_pc,
             function_registry,
             loader,
             #[cfg(feature = "std")]
             compiled_program: None.into(),
-        })
+        }
     }
 
     /// Collects the function labels of a strictly parsed ELF from its static
@@ -893,7 +1003,8 @@ impl<C: ContextObject> Executable<C> {
                 .ok_or(ElfError::ValueOutOfBounds)?;
         }
         let text_section = get_section(elf, b".text")?;
-        if !text_section.vm_range().contains(&header.e_entry) {
+        let e_entry = header.e_entry;
+        if !text_section.vm_range().contains(&e_entry) {
             return Err(ElfError::EntrypointOutOfBounds);
         }
 

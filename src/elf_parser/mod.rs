@@ -632,9 +632,9 @@ impl<'a> Elf64<'a> {
         for program_header in self.program_header_table.iter() {
             let Elf64Phdr {
                 p_vaddr, p_memsz, ..
-            } = program_header;
+            } = *program_header;
 
-            if (*p_vaddr..p_vaddr.err_checked_add(*p_memsz)?).contains(&vaddr) {
+            if (p_vaddr..p_vaddr.err_checked_add(p_memsz)?).contains(&vaddr) {
                 return Ok(Some(program_header));
             }
         }
