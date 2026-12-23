@@ -4,7 +4,7 @@ use super::*;
 use crate::codegen::generate::InterpreterGenerator;
 use crate::codegen::host::AccessSize;
 use crate::codegen::templates::AuxTemplate;
-use crate::codegen::SIG_INVALID_INSN;
+use crate::codegen::{SIG_DIVIDE_BY_ZERO, SIG_INVALID_INSN};
 use crate::memory_region::AccessType;
 use supporting_code::{DivOp, Width};
 
@@ -102,72 +102,55 @@ fn maybe_sign_extend_result<G: Generator + ?Sized>(out: &mut G, dst: Reg) {
     }
 }
 
-/// `dst /= wtemp`
-fn udiv32<G: Generator + ?Sized>(out: &mut G, dst: Reg) {
+/// Unsigned `dst /= divisor` or `dst %= divisor`, where `divisor = None` stands for `RTEMP`.
+///
+/// The divisor must not be zero, see `check_divisor`.
+fn unsigned_divide<G: Generator + ?Sized>(
+    out: &mut G,
+    op: DivOp,
+    width: Width,
+    dst: Reg,
+    divisor: Option<Reg>,
+) {
+    let divisor_reg = divisor.map(u8::from).unwrap_or(RTEMP);
     x64asm!(out
         ; push rax
         ; push rdx
         ; xor edx, edx
-        ; mov eax, Rd(dst)
-        ; div WTEMP
-        ; mov Rd(dst), eax
+        ;;  match width {
+            Width::W64 => x64asm!(out; mov rax, Rq(dst); div Rq(divisor_reg)),
+            Width::W32 => x64asm!(out; mov eax, Rd(dst); div Rd(divisor_reg)),
+        }
+        ;;  match op {
+            DivOp::Div => x64asm!(out; mov Rq(dst), rax),
+            DivOp::Mod => x64asm!(out; mov Rq(dst), rdx),
+        }
         ; pop rdx
         ; pop rax
     );
 }
 
-/// `dst %= wtemp`
-fn urem32<G: Generator + ?Sized>(out: &mut G, dst: Reg) {
-    x64asm!(out
-        ; push rax
-        ; push rdx
-        ; xor edx, edx
-        ; mov eax, Rd(dst)
-        ; div WTEMP
-        ; mov Rd(dst), edx
-        ; pop rdx
-        ; pop rax
-    );
-}
-
-/// `dst /= rtemp`
-fn udiv64<G: Generator + ?Sized>(out: &mut G, dst: Reg) {
-    x64asm!(out
-        ; push rax
-        ; push rdx
-        ; xor edx, edx
-        ; mov rax, Rq(dst)
-        ; div RTEMP
-        ; mov Rq(dst), rax
-        ; pop rdx
-        ; pop rax
-    );
-}
-
-/// `dst %= rtemp`
-fn urem64<G: Generator + ?Sized>(out: &mut G, dst: Reg) {
-    x64asm!(out
-        ; push rax
-        ; push rdx
-        ; xor edx, edx
-        ; mov rax, Rq(dst)
-        ; div RTEMP
-        ; mov Rq(dst), rdx
-        ; pop rdx
-        ; pop rax
-    );
+/// Terminate the execution if the `divisor` is zero.
+fn check_divisor<G: Generator + ?Sized>(out: &mut G, width: Width, divisor: Reg) {
+    load_next_insn_addr(out);
+    match width {
+        Width::W64 => x64asm!(out; test Rq(divisor), Rq(divisor)),
+        Width::W32 => x64asm!(out; test Rd(divisor), Rd(divisor)),
+    }
+    x64asm!(out; jz ->sig_divide_by_zero);
 }
 
 /// Build the code to execute the BPF instruction.
 pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
+    let version = out.version();
+    let supports = SupportingCode::get(version);
     #[cfg(feature = "tracer")]
     {
         load_next_insn_addr(out);
-        invoke_support(out, SupportingCode::get().trace);
+        invoke_support(out, supports.trace);
     }
     let opcode = out.opcode();
     let op = opcode.op();
-    let version = out.version();
     let (Some(dst), Some(src)) = (opcode.dst(), opcode.src()) else {
         return invalid_insn(out);
     };
@@ -295,9 +278,8 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
                 ebpf::BPF_ALU64_STORE => Width::W64,
                 _ => Width::W32,
             };
-            let helper = SupportingCode::get().divide.get_unsigned(div_op, width, dst, src);
-            load_next_insn_addr(out);
-            invoke_support(out, helper);
+            check_divisor(out, width, src);
+            unsigned_divide(out, div_op, width, dst, Some(src));
         }
         #[rustfmt::skip]
         ebpf::UDIV32_REG |
@@ -312,41 +294,40 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
                 ebpf::UDIV64_REG | ebpf::UREM64_REG => Width::W64,
                 _ => Width::W32,
             };
-            let helper = SupportingCode::get().divide.get_unsigned(div_op, width, dst, src);
-            load_next_insn_addr(out);
-            invoke_support(out, helper);
+            check_divisor(out, width, src);
+            unsigned_divide(out, div_op, width, dst, Some(src));
         }
         ebpf::DIV32_IMM if !version.enable_pqr() => {
             x64asm!(out; mov WTEMP, DWORD REL32_IMM);
-            udiv32(out, dst);
+            unsigned_divide(out, DivOp::Div, Width::W32, dst, None);
         }
         ebpf::UDIV32_IMM if version.enable_pqr() => {
             x64asm!(out; mov WTEMP, DWORD REL32_IMM);
-            udiv32(out, dst);
+            unsigned_divide(out, DivOp::Div, Width::W32, dst, None);
         }
         ebpf::MOD32_IMM if !version.enable_pqr() => {
             x64asm!(out; mov WTEMP, DWORD REL32_IMM);
-            urem32(out, dst);
+            unsigned_divide(out, DivOp::Mod, Width::W32, dst, None);
         }
         ebpf::UREM32_IMM if version.enable_pqr() => {
             x64asm!(out; mov WTEMP, DWORD REL32_IMM);
-            urem32(out, dst);
+            unsigned_divide(out, DivOp::Mod, Width::W32, dst, None);
         }
         ebpf::DIV64_IMM if !version.enable_pqr() => {
             x64asm!(out; movsxd RTEMP, DWORD REL32_IMM);
-            udiv64(out, dst);
+            unsigned_divide(out, DivOp::Div, Width::W64, dst, None);
         }
         ebpf::UDIV64_IMM if version.enable_pqr() => {
             x64asm!(out; mov WTEMP, DWORD REL32_IMM);
-            udiv64(out, dst);
+            unsigned_divide(out, DivOp::Div, Width::W64, dst, None);
         }
         ebpf::MOD64_IMM if !version.enable_pqr() => {
             x64asm!(out; movsxd RTEMP, DWORD REL32_IMM);
-            urem64(out, dst);
+            unsigned_divide(out, DivOp::Mod, Width::W64, dst, None);
         }
         ebpf::UREM64_IMM if version.enable_pqr() => {
             x64asm!(out; mov WTEMP, DWORD REL32_IMM);
-            urem64(out, dst);
+            unsigned_divide(out, DivOp::Mod, Width::W64, dst, None);
         }
         ebpf::LSH64_REG => x64asm!(out; shlx Rq(dst), Rq(dst), Rq(src)),
         ebpf::LSH32_REG => x64asm!(out; shlx Rd(dst), Rd(dst), Rd(src)),
@@ -456,14 +437,9 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
                 }
                 _ => Width::W32,
             };
-            let divide = &SupportingCode::get().divide;
-            let helper = if (op & ebpf::BPF_X) == ebpf::BPF_X {
-                divide.get_signed(div_op, width, dst, src)
-            } else {
-                divide.get_signed_imm(div_op, width, dst)
-            };
-            load_next_insn_addr(out);
-            invoke_support(out, helper);
+            let helper = supports.divide.get_signed(div_op, width);
+            let divisor = ((op & ebpf::BPF_X) == ebpf::BPF_X).then_some(src);
+            invoke_divide(out, helper, dst, divisor);
         }
 
         ebpf::JEQ32_REG
@@ -524,22 +500,27 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             load_next_insn_addr(out);
             out.meter_checked();
             match (version.static_syscalls(), src.0) {
-                (false, _) => invoke_support(out, SupportingCode::get().v0v1v2_call_imm),
-                (true, 1) => invoke_support(out, SupportingCode::get().call_imm),
-                (true, 0) => invoke_support(out, SupportingCode::get().syscall),
+                (false, _) | (true, 1) => invoke_support(out, supports.call_imm),
+                (true, 0) => invoke_support(out, supports.syscall.unwrap()),
                 (true, _) => x64asm!(out; jmp ->sig_invalid_insn),
             }
         }
         ebpf::CALL_REG => {
             load_next_insn_addr(out);
             out.meter_checked();
-            if version.callx_uses_src_reg() {
-                invoke_support(out, SupportingCode::get().callx[usize::from(src.0)]);
+            let callee = if version.callx_uses_src_reg() {
+                Some(src)
             } else if version.callx_uses_dst_reg() {
-                invoke_support(out, SupportingCode::get().callx[usize::from(dst.0)]);
+                Some(dst)
             } else {
-                invoke_support(out, SupportingCode::get().v0v1_callx);
-            }
+                None
+            };
+            x64asm!(out
+                ; push RINSN
+                ;; if let Some(callee) = callee { x64asm!(out; mov rax, Rq(callee)) }
+                ; call QWORD [BYTE frame_disp!(callx) + rbp]
+                ; pop RINSN
+            );
         }
         ebpf::EXIT => {
             load_next_insn_addr(out);
@@ -584,7 +565,7 @@ pub(in crate::codegen) fn bpf_insn<G: Generator + ?Sized>(out: &mut G) {
             if !version.move_memory_instruction_classes() =>
         {
             let size = AccessSize::of(op);
-            let memory = &SupportingCode::get().memory;
+            let memory = &supports.memory;
             let fast_stack = !version.manual_stack_frame_bump();
             match op & ebpf::BPF_CLS_MASK {
                 ebpf::BPF_LDX if fast_stack && src == Reg::FRAME_PTR => {
@@ -654,14 +635,21 @@ pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEn
     let invalid_call_target = out.offset();
     x64asm!(out; mov RTEMP, [BYTE frame_disp!(next_insn) + rbp]);
     #[cfg(feature = "tracer")]
-    invoke_support(out, SupportingCode::get().trace);
+    invoke_support(out, SupportingCode::get(out.version()).trace);
 
-    let sig_invalid_insn = out.offset();
     // If the budget was already exceeded at this point, that takes precedence.
+    let sig_invalid_insn = out.offset();
     x64asm!(out
         ; cmp RTEMP, RMETER
         ; ja BYTE =>exceeded
         ;; terminate(out, SIG_INVALID_INSN)
+    );
+
+    let sig_divide_by_zero = out.offset();
+    x64asm!(out
+        ; cmp RTEMP, RMETER
+        ; ja BYTE =>exceeded
+        ;; terminate(out, SIG_DIVIDE_BY_ZERO)
         ; =>exceeded
     );
 
@@ -672,6 +660,7 @@ pub(in crate::codegen) fn island<G: Generator + ?Sized>(out: &mut G) -> IslandEn
     let mut entries = [0; IslandEntry::COUNT];
     entries[IslandEntry::InvalidCallTarget as usize] = invalid_call_target.wrapping_sub(start);
     entries[IslandEntry::SigInvalidInsn as usize] = sig_invalid_insn.wrapping_sub(start);
+    entries[IslandEntry::SigDivideByZero as usize] = sig_divide_by_zero.wrapping_sub(start);
     entries[IslandEntry::SigMeterExceeded as usize] = sig_meter_exceeded.wrapping_sub(start);
     entries
 }
@@ -826,7 +815,7 @@ fn translated_access<G: Generator + ?Sized>(
         ebpf::BPF_LDX => (src, AccessType::Load),
         _ => (dst, AccessType::Store),
     };
-    let translate = SupportingCode::get()
+    let translate = SupportingCode::get(out.version())
         .memory
         .translate(access_type, size, address);
     load_next_insn_addr(out);
@@ -900,6 +889,34 @@ fn invoke_support<G: Generator + ?Sized>(out: &mut G, support_addr: u32) {
         ; mov eax, DWORD support_addr as i32
         ; call rax
         ; pop RINSN
+    );
+}
+
+/// Signed division of `dst` by `divisor` (or by the immediate) with one of the
+/// [`DivideHelpers`](supporting_code::DivideHelpers) at `support_addr`.
+fn invoke_divide<G: Generator + ?Sized>(
+    out: &mut G,
+    support_addr: u32,
+    dst: Reg,
+    divisor: Option<Reg>,
+) {
+    load_next_insn_addr(out);
+    x64asm!(out
+        ;; const { assert!(RINSN == RAX && RTEMP == RCX && RMETER == RDX) }
+        ; push rax
+        ; push rcx
+        ; push rdx
+        ; mov rax, Rq(dst)
+        ;;  match divisor {
+            Some(divisor) => x64asm!(out; mov rcx, Rq(divisor)),
+            None => x64asm!(out; movsxd rcx, DWORD [rcx - 4]),
+        }
+        ; mov edx, DWORD support_addr as i32
+        ; call rdx
+        ; mov Rq(dst), rax
+        ; pop rdx
+        ; pop rcx
+        ; pop rax
     );
 }
 
