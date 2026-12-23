@@ -5,8 +5,11 @@ use solana_sbpf::{
     assert_error, ebpf,
     elf::{ElfError, Executable},
     elf_parser::{
-        consts::{ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_NONE, EM_BPF, ET_REL},
-        types::{Elf64Ehdr, Elf64Phdr, Elf64Shdr},
+        consts::{
+            DT_REL, DT_RELENT, DT_RELSZ, ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB,
+            ELFOSABI_NONE, EM_BPF, ET_REL, SHT_DYNAMIC, SHT_NOBITS, SHT_REL,
+        },
+        types::{Elf64Dyn, Elf64Ehdr, Elf64Phdr, Elf64Rel, Elf64Shdr},
         Elf64, ElfParserError, DEBUG_SYMBOL_NAME_LENGTH_MAXIMUM, SECTION_NAME_LENGTH_MAXIMUM,
     },
     memory_region::{AccessType, MemoryMapping, MemoryRegion},
@@ -652,5 +655,186 @@ fn test_long_dynamic_symbol_name() {
     assert_error!(
         ElfExecutable::load(&elf_bytes, loader_with_labels()),
         "UnknownSymbol"
+    );
+}
+
+// These values truncate to valid ones in 32 bits. Both host widths must reject them,
+// though not always with the same error.
+
+#[test]
+fn test_values_exceeding_32_bit() {
+    let elf_bytes = std::fs::read("tests/elfs/reloc_64_relative_sbpfv0.so").unwrap();
+    let elf = Elf64::parse(&elf_bytes).unwrap();
+
+    // Add 2^32 to each value -> truncation to 32 bits restores the original value.
+    let exceed = |offsets: &[usize]| {
+        let mut elf_bytes = elf_bytes.clone();
+        for offset in offsets {
+            let value = LittleEndian::read_u64(&elf_bytes[*offset..]);
+            LittleEndian::write_u64(&mut elf_bytes[*offset..], value + (1 << 32));
+        }
+        elf_bytes
+    };
+
+    // File offsets of the program headers and entries.
+    let program_header = |index: usize| {
+        elf.file_header().e_phoff as usize + index * std::mem::size_of::<Elf64Phdr>()
+    };
+    let section_header_where = |predicate: &dyn Fn(&Elf64Shdr) -> bool| {
+        let index = elf
+            .section_header_table()
+            .iter()
+            .position(predicate)
+            .unwrap();
+        elf.file_header().e_shoff as usize + index * std::mem::size_of::<Elf64Shdr>()
+    };
+    let section_header = |sh_type| section_header_where(&|header| header.sh_type == sh_type);
+    let section_header_named = |name: &[u8]| {
+        section_header_where(&|header| elf.section_name(header.sh_name).unwrap() == name)
+    };
+    let section = |sh_type| {
+        let offset = section_header(sh_type) + std::mem::offset_of!(Elf64Shdr, sh_offset);
+        LittleEndian::read_u64(&elf_bytes[offset..]) as usize
+    };
+    let dynamic_entry = |d_tag| {
+        (section(SHT_DYNAMIC)..)
+            .step_by(std::mem::size_of::<Elf64Dyn>())
+            .find(|offset| LittleEndian::read_u64(&elf_bytes[*offset..]) == d_tag)
+            .unwrap()
+    };
+
+    for offset in [
+        std::mem::offset_of!(Elf64Ehdr, e_phoff),
+        std::mem::offset_of!(Elf64Ehdr, e_shoff),
+        program_header(0) + std::mem::offset_of!(Elf64Phdr, p_offset),
+        section_header(SHT_REL) + std::mem::offset_of!(Elf64Shdr, sh_offset),
+        section(SHT_REL) + std::mem::offset_of!(Elf64Rel, r_offset),
+    ] {
+        assert_eq!(
+            ElfExecutable::load(&exceed(&[offset]), loader()).unwrap_err(),
+            ElfError::ValueOutOfBounds,
+            "value at offset {offset:#x}",
+        );
+    }
+
+    // A section skipped by the parser but checked by the loader.
+    let comment = section_header_named(b".comment");
+    let mut elf_bytes_nobits = exceed(&[comment + std::mem::offset_of!(Elf64Shdr, sh_offset)]);
+    LittleEndian::write_u32(
+        &mut elf_bytes_nobits[comment + std::mem::offset_of!(Elf64Shdr, sh_type)..],
+        SHT_NOBITS,
+    );
+    assert_eq!(
+        ElfExecutable::load(&elf_bytes_nobits, loader()).unwrap_err(),
+        ElfError::ValueOutOfBounds,
+    );
+
+    // A read-only section at 4 GiB, which would wrap to address 0 on 32-bit hosts.
+    let mut elf_bytes_rodata = elf_bytes.clone();
+    LittleEndian::write_u64(
+        &mut elf_bytes_rodata
+            [section_header_named(b".rodata") + std::mem::offset_of!(Elf64Shdr, sh_addr)..],
+        1 << 32,
+    );
+    assert_eq!(
+        ElfExecutable::load(&elf_bytes_rodata, loader()).unwrap_err(),
+        ElfError::ValueOutOfBounds,
+    );
+
+    // The enlarged section overlaps the section header table, checked first. Its end
+    // does not fit in a 32-bit `usize`, which fails before that.
+    let offset = section_header(SHT_REL) + std::mem::offset_of!(Elf64Shdr, sh_size);
+    let expected = if cfg!(target_pointer_width = "32") {
+        ElfError::ValueOutOfBounds
+    } else {
+        ElfError::FailedToParse(ElfParserError::Overlap.to_string())
+    };
+    assert_eq!(
+        ElfExecutable::load(&exceed(&[offset]), loader()).unwrap_err(),
+        expected,
+    );
+
+    // Unknown dynamic tags are ignored.
+    assert!(elf.dynamic_relocations_table().is_some());
+    assert!(Elf64::parse(&exceed(&[dynamic_entry(DT_REL)]))
+        .unwrap()
+        .dynamic_relocations_table()
+        .is_none());
+
+    // A relocation table range which does not fit in a 32-bit `usize`.
+    let table_range_error = || {
+        if cfg!(target_pointer_width = "32") {
+            ElfParserError::OutOfBounds
+        } else {
+            ElfParserError::InvalidDynamicSectionTable
+        }
+    };
+
+    // Relocation table size and entry size.
+    let d_val = std::mem::offset_of!(Elf64Dyn, d_val);
+    for (d_tag, expected) in [
+        (DT_RELSZ, table_range_error()),
+        (DT_RELENT, ElfParserError::InvalidDynamicSectionTable),
+    ] {
+        assert_eq!(
+            Elf64::parse(&exceed(&[dynamic_entry(d_tag) + d_val])).unwrap_err(),
+            expected,
+        );
+    }
+
+    // Relocation table address, with its containing segment enlarged accordingly.
+    let dt_rel = LittleEndian::read_u64(&elf_bytes[dynamic_entry(DT_REL) + d_val..]);
+    let segment = elf
+        .program_header_table()
+        .iter()
+        .position(|program_header| program_header.vm_range().contains(&dt_rel))
+        .unwrap();
+    assert_eq!(
+        Elf64::parse(&exceed(&[
+            dynamic_entry(DT_REL) + d_val,
+            program_header(segment) + std::mem::offset_of!(Elf64Phdr, p_memsz),
+        ]))
+        .unwrap_err(),
+        table_range_error(),
+    );
+}
+
+#[test]
+fn test_function_keys() {
+    let elf_bytes = std::fs::read("tests/elfs/relative_call_sbpfv0.so").unwrap();
+    let executable = ElfExecutable::load(&elf_bytes, loader()).unwrap();
+    let function_registry = executable.get_function_registry();
+    assert_eq!(function_registry.keys().count(), 3);
+
+    // Function keys must be independent of host pointer width.
+    for (key, (name, pc)) in function_registry.iter() {
+        let expected = if name == b"entrypoint" {
+            ebpf::hash_symbol_name(b"entrypoint")
+        } else {
+            ebpf::hash_symbol_name(&(pc as u64).to_le_bytes())
+        };
+        assert_eq!(key, expected);
+    }
+}
+
+#[test]
+fn test_misaligned_section_header_table() {
+    // `u64` may only be 4-byte aligned on 32-bit hosts, misaligned tables must still be rejected.
+    let mut elf_bytes = std::fs::read("tests/elfs/reloc_64_relative_sbpfv0.so").unwrap();
+    let e_shoff = std::mem::offset_of!(Elf64Ehdr, e_shoff);
+    let table_offset = LittleEndian::read_u64(&elf_bytes[e_shoff..]) as usize;
+    let e_shnum = LittleEndian::read_u16(&elf_bytes[std::mem::offset_of!(Elf64Ehdr, e_shnum)..]);
+    assert_eq!(
+        table_offset + e_shnum as usize * std::mem::size_of::<Elf64Shdr>(),
+        elf_bytes.len(),
+    );
+    assert!(ElfExecutable::load(&elf_bytes, loader()).is_ok());
+
+    // Move the section header table (at EOF) forward by 4 bytes.
+    elf_bytes.splice(table_offset..table_offset, [0; 4]);
+    LittleEndian::write_u64(&mut elf_bytes[e_shoff..], table_offset as u64 + 4);
+    assert_eq!(
+        ElfExecutable::load(&elf_bytes, loader()).unwrap_err(),
+        ElfError::FailedToParse(ElfParserError::InvalidAlignment.to_string()),
     );
 }

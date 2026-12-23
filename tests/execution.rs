@@ -1,6 +1,11 @@
 #![allow(clippy::literal_string_with_formatting_args)]
 #![allow(clippy::arithmetic_side_effects)]
-#![cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
+// Runs on 32 bit hosts, with the interpreter only.
+#![cfg(all(
+    feature = "std",
+    not(target_os = "windows"),
+    any(target_arch = "x86_64", target_pointer_width = "32")
+))]
 
 // Copyright 2020 Solana Maintainers <maintainers@solana.com>
 //
@@ -16,9 +21,11 @@ extern crate thiserror;
 use byteorder::{ByteOrder, LittleEndian};
 #[cfg(all(not(windows), target_arch = "x86_64"))]
 use rand::{rngs::SmallRng, RngCore, SeedableRng};
+#[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
+use solana_sbpf::create_vm;
 use solana_sbpf::{
     assembler::assemble,
-    assert_error, create_vm, declare_builtin_function, ebpf,
+    assert_error, declare_builtin_function, ebpf,
     elf::Executable,
     error::{EbpfError, ProgramResult},
     memory_region::{AccessType, MemoryRegion},
@@ -2464,6 +2471,21 @@ fn test_err_callx_oob_high() {
         "
         add64 r10, 0
         lddw r0, 0x200000000
+        callx r0
+        exit",
+        NO_INPUT,
+        TestContextObject::new(3),
+        ProgramResult::Err(EbpfError::CallOutsideTextSegment),
+    );
+}
+
+#[test]
+fn test_err_callx_oob_beyond_32_bit() {
+    // Instruction at 2^32 + 4, which would truncate to `exit` on 32-bit hosts.
+    test_interpreter_and_jit_asm!(
+        "
+        add64 r10, 0
+        lddw r0, 0x900000020
         callx r0
         exit",
         NO_INPUT,

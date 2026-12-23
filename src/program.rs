@@ -254,7 +254,9 @@ impl<T: Copy + PartialEq> FunctionRegistry<T> {
             let hash = if name == b"entrypoint" {
                 ebpf::hash_symbol_name(b"entrypoint")
             } else {
-                ebpf::hash_symbol_name(&usize::from(value).to_le_bytes())
+                // The key is embedded in relocated bytecode, so it must be independent of host
+                // pointer width.
+                ebpf::hash_symbol_name(&(usize::from(value) as u64).to_le_bytes())
             };
             if loader.get_function_registry().lookup_by_key(hash).is_some() {
                 return Err(ElfError::SymbolHashCollision(hash));

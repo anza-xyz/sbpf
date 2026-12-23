@@ -40,6 +40,21 @@ jobs:
       # NOTE: command below modifies `Cargo.toml` files, so run last.
       - run: cargo hack --remove-dev-deps check --no-default-features --target wasm32v1-none
 
+  test-32-bit:
+    name: Test 32 bit
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-Dwarnings"
+      # `alloca` needs a C compiler, use gcc with freestanding headers.
+      CC_i686_unknown_linux_musl: gcc
+      CFLAGS_i686_unknown_linux_musl: "-ffreestanding"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: rustup update --no-self-update
+      - run: rustup target add i686-unknown-linux-musl
+      # Test the interpreter only. musl binaries are static.
+      - run: cargo test --locked --target i686-unknown-linux-musl
+
   clippy:
     name: Clippy
     runs-on: ${{ matrix.os }}
@@ -146,6 +161,7 @@ jobs:
     needs:
       - fmt
       - no-std
+      - test-32-bit
       - clippy
       - test
       - coverage
