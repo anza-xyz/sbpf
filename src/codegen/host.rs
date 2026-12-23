@@ -3,8 +3,8 @@
 use super::arch::host_abi;
 use super::generate::Reg;
 use crate::ebpf;
-use crate::error::{EbpfError, ProgramResult, StableResult};
-use crate::memory_region::{AccessType, MappingHeader, MemoryMapping};
+use crate::error::{EbpfError, ProgramResult};
+use crate::memory_region::{AccessType, MappingHeader, MemoryMapping, MemoryRegion};
 use crate::program::{BuiltinFunction, FunctionRegistry, SBPFVersion};
 use crate::vm::{ContextObject, EbpfVm};
 
@@ -184,8 +184,12 @@ impl AccessSize {
     }
 }
 
-unsafe fn memory_mapping<'a>(memory: *mut MappingHeader) -> &'a mut MemoryMapping {
-    &mut *(std::ptr::slice_from_raw_parts_mut(memory, (*memory).regions_len) as *mut MemoryMapping)
+/// The mapping with the `regions`, which [`MappingHeader::LAYOUT`] precedes.
+unsafe fn memory_mapping<'a>(regions: *mut MemoryRegion) -> &'a mut MemoryMapping {
+    let header = regions
+        .byte_sub(MappingHeader::LAYOUT.size())
+        .cast::<MappingHeader>();
+    &mut *(std::ptr::slice_from_raw_parts_mut(header, (*header).regions_len) as *mut MemoryMapping)
 }
 
 /// The instruction meter registers, spilled to memory for the memory functions.
@@ -223,41 +227,42 @@ impl MeterSlots {
 }
 
 host_abi! {
-    /// The translation of `vm_addr` for a load of `len` bytes. It depends on the
-    /// [`ContextObject`] for the access violation handler.
+    /// The translation of `vm_addr` for a load of `len` bytes outside of the aligned regions,
+    /// which the supporting code translates itself. It depends on the [`ContextObject`] for the
+    /// access violation handler.
     ///
     /// Returns the host address, or fails with the error in `vm.program_result`.
     pub(super) fn translate_load<C: ContextObject>(
-        memory: *mut MappingHeader,
+        memory_regions: *mut MemoryRegion,
         meter: &mut MeterSlots,
         vm_addr: u64,
         len: u64,
         vm: &mut EbpfVm<C>,
     ) -> HostCallResult {
         // SAFETY: The VM's memory mapping is live while its program runs.
-        let mapping = unsafe { memory_mapping(memory) };
-        if let StableResult::Ok(host) = mapping.map(AccessType::Load, vm_addr, len) {
-            return HostCallResult::ok(host.ptr().cast::<u8>() as u64);
+        let mapping = unsafe { memory_mapping(memory_regions) };
+        match mapping.map_unaligned(AccessType::Load, vm_addr, len) {
+            Some(host) => HostCallResult::ok(host.ptr().cast::<u8>() as u64),
+            None => translate_with_handler::<C>(AccessType::Load, meter, vm_addr, len, vm),
         }
-        translate_with_handler::<C>(AccessType::Load, meter, vm_addr, len, vm)
     }
 }
 
 host_abi! {
     /// [`translate_load`] for stores.
     pub(super) fn translate_store<C: ContextObject>(
-        memory: *mut MappingHeader,
+        memory_regions: *mut MemoryRegion,
         meter: &mut MeterSlots,
         vm_addr: u64,
         len: u64,
         vm: &mut EbpfVm<C>,
     ) -> HostCallResult {
         // SAFETY: The VM's memory mapping is live while its program runs.
-        let mapping = unsafe { memory_mapping(memory) };
-        if let StableResult::Ok(host) = mapping.map(AccessType::Store, vm_addr, len) {
-            return HostCallResult::ok(host.ptr().cast::<u8>() as u64);
+        let mapping = unsafe { memory_mapping(memory_regions) };
+        match mapping.map_unaligned(AccessType::Store, vm_addr, len) {
+            Some(host) => HostCallResult::ok(host.ptr().cast::<u8>() as u64),
+            None => translate_with_handler::<C>(AccessType::Store, meter, vm_addr, len, vm),
         }
-        translate_with_handler::<C>(AccessType::Store, meter, vm_addr, len, vm)
     }
 }
 
