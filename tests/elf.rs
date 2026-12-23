@@ -456,7 +456,7 @@ fn test_owned_ro_region_no_initial_gap() {
             .map(
                 AccessType::Load,
                 ebpf::MM_REGION_SIZE,
-                s3.sh_addr + s3.sh_size
+                (s3.sh_addr + s3.sh_size) as u32,
             )
             .unwrap()
             .ptr()
@@ -504,7 +504,7 @@ fn test_owned_ro_region_initial_gap_mappable() {
             .map(
                 AccessType::Load,
                 ebpf::MM_REGION_SIZE,
-                s3.sh_addr + s3.sh_size
+                (s3.sh_addr + s3.sh_size) as u32,
             )
             .unwrap()
             .ptr()

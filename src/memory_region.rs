@@ -353,7 +353,7 @@ impl MemoryRegion {
         &self,
         access_type: AccessType,
         vm_addr: u64,
-        len: u64,
+        len: u32,
     ) -> Option<HostBuffer> {
         let bound = match access_type {
             AccessType::Load => self.len,
@@ -377,7 +377,7 @@ impl MemoryRegion {
                 None
             };
         }
-        match begin_offset.checked_add(len) {
+        match begin_offset.checked_add(u64::from(len)) {
             Some(end_offset) if end_offset <= bound => self
                 .host_buffer()
                 .get(begin_offset as usize..end_offset as usize),
@@ -594,7 +594,7 @@ impl MemoryMapping {
         &self,
         access_type: AccessType,
         vm_addr: u64,
-        len: u64,
+        len: u32,
     ) -> StableResult<HostBuffer, EbpfError> {
         if let Some((_, region)) = self.find_aligned_region(vm_addr) {
             if let Some(buffer) = self.map_aligned_region(region, access_type, vm_addr, len) {
@@ -608,7 +608,7 @@ impl MemoryMapping {
                 return StableResult::Ok(buffer);
             }
         }
-        StableResult::Err(self.generate_access_violation(access_type, vm_addr, len))
+        StableResult::Err(self.generate_access_violation(access_type, vm_addr, u64::from(len)))
     }
 
     /// The host buffer for an access to the aligned `region`, if it is allowed.
@@ -618,7 +618,7 @@ impl MemoryMapping {
         region: &MemoryRegion,
         access_type: AccessType,
         vm_addr: u64,
-        len: u64,
+        len: u32,
     ) -> Option<HostBuffer> {
         let host = self.host_ptr_aligned_region(region, access_type, vm_addr, len)?;
         let buffer = ptr::slice_from_raw_parts_mut(host, len as usize);
@@ -637,7 +637,7 @@ impl MemoryMapping {
         region: &MemoryRegion,
         access_type: AccessType,
         vm_addr: u64,
-        len: u64,
+        len: u32,
     ) -> Option<*mut u8> {
         let bound = match access_type {
             AccessType::Load => region.len,
@@ -646,7 +646,7 @@ impl MemoryMapping {
         let slot_mask = self.header.slot_size().wrapping_sub(1);
         debug_assert_eq!(region.vm_addr, vm_addr & !slot_mask);
         let offset = vm_addr & slot_mask;
-        if offset.wrapping_add(len) > bound {
+        if offset.wrapping_add(u64::from(len)) > bound {
             return None;
         }
         // SAFETY: `offset + len` is within the host buffer.
@@ -659,7 +659,7 @@ impl MemoryMapping {
         region: &MemoryRegion,
         access_type: AccessType,
         vm_addr: u64,
-        len: u64,
+        len: u32,
     ) -> Option<HostBuffer> {
         region.vm_to_host_buffer(access_type, vm_addr, len)
     }
@@ -671,8 +671,8 @@ impl MemoryMapping {
     /// and will return an appropriate error for the guest.
     #[inline]
     pub fn load_first_attempt<T: Pod + Into<u64>>(&mut self, vm_addr: u64) -> Option<u64> {
-        let len = mem::size_of::<T>() as u64;
-        debug_assert!(len <= mem::size_of::<u64>() as u64);
+        let len = mem::size_of::<T>() as u32;
+        debug_assert!(len <= mem::size_of::<u64>() as u32);
         if let Some((_, region)) = self.find_aligned_region(vm_addr) {
             if let Some(host) = self.host_ptr_aligned_region(region, AccessType::Load, vm_addr, len)
             {
@@ -689,7 +689,7 @@ impl MemoryMapping {
     /// Out of line, so that the aligned case does not need to preserve registers for it.
     #[inline(never)]
     fn load_unaligned<T: Pod + Into<u64>>(&self, vm_addr: u64) -> Option<u64> {
-        let len = mem::size_of::<T>() as u64;
+        let len = mem::size_of::<T>() as u32;
         let buf = self.map_unaligned(AccessType::Load, vm_addr, len)?;
         Some(unsafe { ptr::read_unaligned::<T>(buf.ptr().cast()) }.into())
     }
@@ -700,8 +700,8 @@ impl MemoryMapping {
     /// `false` is returned.
     #[inline]
     pub fn store_first_attempt<T: Pod>(&mut self, value: T, vm_addr: u64) -> bool {
-        let len = mem::size_of::<T>() as u64;
-        debug_assert!(len <= mem::size_of::<u64>() as u64);
+        let len = mem::size_of::<T>() as u32;
+        debug_assert!(len <= mem::size_of::<u64>() as u32);
         if let Some((_, region)) = self.find_aligned_region(vm_addr) {
             if let Some(host) =
                 self.host_ptr_aligned_region(region, AccessType::Store, vm_addr, len)
@@ -720,7 +720,7 @@ impl MemoryMapping {
     /// Out of line, so that the aligned case does not need to preserve registers for it.
     #[inline(never)]
     fn store_unaligned<T: Pod>(&self, value: T, vm_addr: u64) -> bool {
-        let len = mem::size_of::<T>() as u64;
+        let len = mem::size_of::<T>() as u32;
         let Some(buf) = self.map_unaligned(AccessType::Store, vm_addr, len) else {
             return false;
         };
@@ -737,7 +737,7 @@ impl MemoryMapping {
         &self,
         access_type: AccessType,
         vm_addr: u64,
-        len: u64,
+        len: u32,
     ) -> Option<HostBuffer> {
         let (_index, region) = self.find_unaligned_region(vm_addr)?;
         Self::map_unaligned_region(region, access_type, vm_addr, len)
@@ -754,8 +754,8 @@ impl MemoryMapping {
         unsafe {
             // SAFETY: Sound under the stacked lifetimes model – we've only one `VmAddress`.
             vm.with_vm(|vm| {
-                let len = mem::size_of::<T>() as u64;
-                debug_assert!(len <= mem::size_of::<u64>() as u64);
+                let len = mem::size_of::<T>() as u32;
+                debug_assert!(len <= mem::size_of::<u64>() as u32);
                 if let Some(buf) = Self::map_second_attempt(AccessType::Load, vm_addr, len, vm) {
                     let value = ptr::read_unaligned::<T>(buf.ptr().cast());
                     vm.program_result = ProgramResult::Ok(value.into());
@@ -776,8 +776,8 @@ impl MemoryMapping {
         unsafe {
             // SAFETY: Sound under the stacked lifetimes model – we've only one `VmAddress`.
             vm.with_vm(|vm| {
-                let len = mem::size_of::<T>() as u64;
-                debug_assert!(len <= mem::size_of::<u64>() as u64);
+                let len = mem::size_of::<T>() as u32;
+                debug_assert!(len <= mem::size_of::<u64>() as u32);
                 if let Some(buf) = Self::map_second_attempt(AccessType::Store, vm_addr, len, vm) {
                     ptr::write_unaligned::<T>(buf.ptr_mut().cast(), value);
                     vm.program_result = ProgramResult::Ok(0);
@@ -797,7 +797,7 @@ impl MemoryMapping {
     pub(crate) fn map_second_attempt<C: ContextObject>(
         access_type: AccessType,
         vm_addr: u64,
-        len: u64,
+        len: u32,
         vm: &mut EbpfVm<C>,
     ) -> Option<HostBuffer> {
         debug_assert!(vm.memory().header.initialized);
@@ -1002,9 +1002,10 @@ impl MemoryMapping {
         )
     }
 
+    /// The error for an access of `len` bytes at `vm_addr` that is not allowed.
     #[cold]
     #[inline(never)]
-    fn generate_access_violation(
+    pub fn generate_access_violation(
         &self,
         access_type: AccessType,
         vm_addr: u64,
@@ -1044,8 +1045,9 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
     context_object: &mut C,
     access_type: AccessType,
     vm_addr: u64,
-    len: u64,
+    len: u32,
 ) -> StableResult<HostBuffer, EbpfError> {
+    let len64 = u64::from(len);
     let memory_mapping = context_object.active_mapping();
     let regions = memory_mapping.get_regions();
     let Some((region_index, region)) = memory_mapping.find_region(vm_addr) else {
@@ -1053,7 +1055,7 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
         return StableResult::Err(memory_mapping.generate_access_violation(
             access_type,
             vm_addr,
-            len,
+            len64,
         ));
     };
     let mut region = region.clone();
@@ -1065,7 +1067,7 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
         // Aligned regions cannot exceed its slot boundaries.
         max_len = max_len.min(memory_mapping.header.slot_size());
     }
-    context_object.handle_access_violation(&mut region, max_len, access_type, vm_addr, len);
+    context_object.handle_access_violation(&mut region, max_len, access_type, vm_addr, len64);
     let memory_mapping = context_object.active_mapping();
     if let Some(host_buffer) = region.vm_to_host_buffer(access_type, vm_addr, len) {
         if let Err(err) = unsafe { memory_mapping.replace_region(region_index, region) } {
@@ -1074,7 +1076,7 @@ fn invoke_access_violation_handler_then_map<C: ContextObject>(
         return StableResult::Ok(host_buffer);
     }
     // The handler did not change the region in the mapping, so the original one still applies.
-    StableResult::Err(memory_mapping.generate_access_violation(access_type, vm_addr, len))
+    StableResult::Err(memory_mapping.generate_access_violation(access_type, vm_addr, len64))
 }
 
 /// Map virtual memory to host memory and potentially call
@@ -1086,7 +1088,7 @@ pub fn map_with_access_violation_handler<C: ContextObject>(
     context_object: &mut C,
     access_type: AccessType,
     vm_addr: u64,
-    len: u64,
+    len: u32,
 ) -> StableResult<HostBuffer, EbpfError> {
     let memory_mapping = context_object.active_mapping();
     match memory_mapping.map(access_type, vm_addr, len) {
@@ -1269,7 +1271,7 @@ mod test {
             None
         );
         assert_eq!(
-            region.vm_to_host_buffer(AccessType::Load, 1, u64::MAX),
+            region.vm_to_host_buffer(AccessType::Load, 1, u32::MAX),
             None
         );
 

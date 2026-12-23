@@ -236,7 +236,7 @@ host_abi! {
         memory_regions: *mut MemoryRegion,
         meter: &mut MeterSlots,
         vm_addr: u64,
-        len: u64,
+        len: u32,
         vm: &mut EbpfVm<C>,
     ) -> HostCallResult {
         // SAFETY: The VM's memory mapping is live while its program runs.
@@ -254,7 +254,7 @@ host_abi! {
         memory_regions: *mut MemoryRegion,
         meter: &mut MeterSlots,
         vm_addr: u64,
-        len: u64,
+        len: u32,
         vm: &mut EbpfVm<C>,
     ) -> HostCallResult {
         // SAFETY: The VM's memory mapping is live while its program runs.
@@ -282,7 +282,7 @@ extern "sysv64" fn translate_with_handler<C: ContextObject>(
     access_type: AccessType,
     meter: &mut MeterSlots,
     vm_addr: u64,
-    len: u64,
+    len: u32,
     vm: &mut EbpfVm<C>,
 ) -> HostCallResult {
     // The access violation handler may consume from the budget, so the VM needs to know how
