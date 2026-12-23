@@ -658,68 +658,77 @@ fn test_long_dynamic_symbol_name() {
     );
 }
 
-fn assert_parses_unaligned<T: std::fmt::Debug + PartialEq>(
-    parse_aligned: impl Fn(&[u8]) -> T,
-    parse_unaligned: impl Fn(&[u8], usize) -> Result<T, ElfParserError>,
-) {
-    let header_len = std::mem::size_of::<T>();
-    let header_align = std::mem::align_of::<T>();
-    assert!(header_align > 1);
+#[test]
+fn test_parse_file_header_unaligned() {
+    let header_len = std::mem::size_of::<Elf64Ehdr>();
+    let header_align = std::mem::align_of::<u64>();
 
     let header_bytes = (0..header_len as u8).collect::<Vec<_>>();
 
     // Fail - Truncated header
-    let err = parse_unaligned(&header_bytes[..header_len - 1], 0).unwrap_err();
-    assert_eq!(err, ElfParserError::OutOfBounds);
-
-    // Fail - Offset reads past the end
-    let err = parse_unaligned(&header_bytes, 1).unwrap_err();
-    assert_eq!(err, ElfParserError::OutOfBounds);
-
-    // Fail - Offset overflows
-    let err = parse_unaligned(&header_bytes, usize::MAX).unwrap_err();
+    let err = Elf64::parse_file_header(&header_bytes[..header_len - 1]).unwrap_err();
     assert_eq!(err, ElfParserError::OutOfBounds);
 
     // Set up our initial, aligned buffer.
     let mut buffer = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(header_len + header_align);
     buffer.as_slice_mut()[..header_len].copy_from_slice(&header_bytes);
-    let expected_header = parse_aligned(buffer.as_slice());
+    let expected_header = Elf64::parse_file_header(buffer.as_slice())
+        .unwrap()
+        .1
+        .clone();
 
     // Success
     for misalignment in 1..header_align {
         buffer.as_slice_mut()[misalignment..header_len + misalignment]
             .copy_from_slice(&header_bytes);
-        let header = parse_unaligned(buffer.as_slice(), misalignment).unwrap();
-        assert_eq!(header, expected_header);
+        let bytes = &buffer.as_slice()[misalignment..];
+        let (_, header) = Elf64::parse_file_header(bytes).unwrap();
+        assert_eq!(header, &expected_header);
+        assert!(std::ptr::eq(header, bytes.as_ptr().cast()));
     }
 }
 
 #[test]
-fn test_parse_file_header_unaligned() {
-    assert_parses_unaligned(
-        |bytes| Elf64::parse_file_header(bytes).unwrap().1.clone(),
-        Elf64::parse_file_header_unaligned,
-    );
-}
-
-#[test]
 fn test_parse_program_header_unaligned() {
-    assert_parses_unaligned(
-        |bytes| {
-            Elf64::slice_from_bytes::<Elf64Phdr>(bytes, 0..std::mem::size_of::<Elf64Phdr>())
-                .unwrap()[0]
-                .clone()
-        },
-        Elf64::parse_program_header_unaligned,
-    );
+    let header_len = std::mem::size_of::<Elf64Phdr>();
+    let table_len = 2 * header_len;
+    let header_align = std::mem::align_of::<u64>();
+
+    let table_bytes = (0..table_len as u8).collect::<Vec<_>>();
+
+    // Fail - Truncated table
+    let err = Elf64::slice_from_bytes::<Elf64Phdr>(&table_bytes[..table_len - 1], 0..table_len)
+        .unwrap_err();
+    assert_eq!(err, ElfParserError::OutOfBounds);
+
+    // Set up our initial, aligned buffer.
+    let mut buffer = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(table_len + header_align);
+    buffer.as_slice_mut()[..table_len].copy_from_slice(&table_bytes);
+    let expected_headers = Elf64::slice_from_bytes::<Elf64Phdr>(buffer.as_slice(), 0..table_len)
+        .unwrap()
+        .to_vec();
+    assert_eq!(expected_headers.len(), 2);
+
+    // Success
+    for misalignment in 1..header_align {
+        buffer.as_slice_mut()[misalignment..table_len + misalignment].copy_from_slice(&table_bytes);
+        let bytes = &buffer.as_slice()[misalignment..];
+        let headers = Elf64::slice_from_bytes::<Elf64Phdr>(bytes, 0..table_len).unwrap();
+        assert_eq!(headers, expected_headers.as_slice());
+        for (index, header) in headers.iter().enumerate() {
+            assert!(std::ptr::eq(
+                header,
+                bytes[index * header_len..].as_ptr().cast()
+            ));
+        }
+    }
 }
 
 #[test]
 fn test_load_with_strict_parser_unaligned() {
     let elf_bytes = std::fs::read("tests/elfs/strict_header.so").expect("failed to read elf file");
     let headers_len = std::mem::size_of::<Elf64Ehdr>() + 2 * std::mem::size_of::<Elf64Phdr>();
-    let header_align = std::mem::align_of::<Elf64Ehdr>();
-    assert!(header_align > 1);
+    let header_align = std::mem::align_of::<u64>();
 
     let mut buffer =
         AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(elf_bytes.len() + header_align);
@@ -756,6 +765,44 @@ fn test_load_with_strict_parser_unaligned() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn test_strict_parser_program_headers() {
+    let elf_bytes = std::fs::read("tests/elfs/strict_header.so").unwrap();
+    let e_phnum = std::mem::offset_of!(Elf64Ehdr, e_phnum);
+    let p_offset = std::mem::offset_of!(Elf64Phdr, p_offset);
+    let header_len = std::mem::size_of::<Elf64Phdr>();
+    let first_header = std::mem::size_of::<Elf64Ehdr>();
+    let second_header = first_header + header_len;
+    let load = |elf_bytes: &[u8]| ElfExecutable::load_with_strict_parser(elf_bytes, loader());
+
+    // Success - Rodata and bytecode
+    let executable = load(&elf_bytes).unwrap();
+    assert_eq!(executable.get_ro_section(), &elf_bytes[0xE8..0xF0]);
+    assert_eq!(executable.get_text_bytes().1, &elf_bytes[0xF0..0x120]);
+
+    // Success - Bytecode only
+    {
+        let mut elf_bytes = elf_bytes.clone();
+        elf_bytes[e_phnum] = 1;
+        elf_bytes.copy_within(second_header..second_header + header_len, first_header);
+        LittleEndian::write_u64(&mut elf_bytes[first_header + p_offset..], 0x78);
+        let executable = load(&elf_bytes).unwrap();
+        assert!(executable.get_ro_section().is_empty());
+        assert_eq!(executable.get_text_bytes().1, &elf_bytes[0x78..0xA8]);
+    }
+
+    // Fail - Spoofed e_phnum: only the rodata header is declared, but the
+    // bytecode header after it would be valid if it were read.
+    {
+        let mut elf_bytes = elf_bytes.clone();
+        elf_bytes[e_phnum] = 1;
+        LittleEndian::write_u64(&mut elf_bytes[first_header + p_offset..], 0x78);
+        LittleEndian::write_u64(&mut elf_bytes[second_header + p_offset..], 0x80);
+        let err = load(&elf_bytes).unwrap_err();
+        assert_eq!(err, ElfParserError::InvalidFileHeader);
     }
 }
 

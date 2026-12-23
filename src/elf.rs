@@ -237,11 +237,11 @@ impl BpfRelocationType {
 }
 
 /// The layout of an ELF that passed [`Executable::parse_strict`].
-struct StrictLayout {
-    file_header: Elf64Ehdr,
+struct StrictLayout<'a> {
+    file_header: &'a Elf64Ehdr,
     file_header_range: Range<usize>,
     program_header_table_range: Range<usize>,
-    bytecode_header: Elf64Phdr,
+    bytecode_header: &'a Elf64Phdr,
     ro_section_range: Range<usize>,
     text_section_range: Range<usize>,
     entry_pc: usize,
@@ -256,7 +256,7 @@ pub struct VerifiedElf<'a, C: ContextObject>(VerifiedElfInner<'a, C>);
 enum VerifiedElfInner<'a, C: ContextObject> {
     Borrowed {
         bytes: &'a [u8],
-        layout: StrictLayout,
+        layout: StrictLayout<'a>,
         sbpf_version: SBPFVersion,
         loader: Arc<BuiltinProgram<C>>,
     },
@@ -602,11 +602,10 @@ impl<C: ContextObject> Executable<C> {
     }
 
     /// Checks an ELF against the strict ruleset, in place.
-    fn parse_strict(bytes: &[u8]) -> Result<StrictLayout, ElfParserError> {
+    fn parse_strict(bytes: &[u8]) -> Result<StrictLayout<'_>, ElfParserError> {
         use crate::elf_parser::consts::{ELFMAG, EV_CURRENT, PF_R, PF_X, PT_LOAD};
 
-        let file_header_range = 0..mem::size_of::<Elf64Ehdr>();
-        let file_header = Elf64::parse_file_header_unaligned(bytes, file_header_range.start)?;
+        let (file_header_range, file_header) = Elf64::parse_file_header(bytes)?;
         let program_header_table_range = mem::size_of::<Elf64Ehdr>()
             ..mem::size_of::<Elf64Phdr>()
                 .saturating_mul(file_header.e_phnum as usize)
@@ -640,29 +639,21 @@ impl<C: ContextObject> Executable<C> {
             (PF_R, ebpf::MM_RODATA_START),   // read only data
             (PF_X, ebpf::MM_BYTECODE_START), // byte code
         ];
-        let first_program_header_start = program_header_table_range.start;
-        let first_program_header =
-            Elf64::parse_program_header_unaligned(bytes, first_program_header_start)?;
-        let (rodata_header, bytecode_header) =
-            if first_program_header.p_flags != EXPECTED_PROGRAM_HEADERS[0].0 {
-                // If the first program header is not marked as PF_R (readonly),
-                // then expect it to be the bytecode instead.
-                (None, first_program_header)
-            } else if file_header.e_phnum < 2 {
-                return Err(ElfParserError::InvalidFileHeader);
-            } else {
-                let second_program_header_start =
-                    first_program_header_start.saturating_add(mem::size_of::<Elf64Phdr>());
-                let second_program_header =
-                    Elf64::parse_program_header_unaligned(bytes, second_program_header_start)?;
-                (Some(first_program_header), second_program_header)
-            };
+        let program_header_table =
+            Elf64::slice_from_bytes::<Elf64Phdr>(bytes, program_header_table_range.clone())?;
+        let (rodata_header, bytecode_header) = match program_header_table {
+            // If the first program header is not marked as PF_R (readonly),
+            // then expect it to be the bytecode instead.
+            [first, ..] if first.p_flags != EXPECTED_PROGRAM_HEADERS[0].0 => (None, first),
+            [first, second, ..] => (Some(first), second),
+            _ => return Err(ElfParserError::InvalidFileHeader),
+        };
         let mut expected_offset = program_header_table_range.end as u64;
         let program_headers = rodata_header
-            .iter()
+            .into_iter()
             .zip(&EXPECTED_PROGRAM_HEADERS[..1])
-            .chain(std::iter::once((
-                &bytecode_header,
+            .chain(core::iter::once((
+                bytecode_header,
                 &EXPECTED_PROGRAM_HEADERS[1],
             )));
         for (program_header, (p_flags, p_vaddr)) in program_headers {
@@ -720,7 +711,7 @@ impl<C: ContextObject> Executable<C> {
     /// copying its bytes.
     fn from_strict_layout(
         bytes: &[u8],
-        layout: StrictLayout,
+        layout: StrictLayout<'_>,
         loader: Arc<BuiltinProgram<C>>,
     ) -> Self {
         let StrictLayout {
@@ -741,10 +732,10 @@ impl<C: ContextObject> Executable<C> {
         let function_registry = if config.enable_symbol_and_section_labels {
             Self::parse_debug_labels(
                 aligned_memory.as_slice(),
-                &file_header,
+                file_header,
                 file_header_range,
                 program_header_table_range,
-                &bytecode_header,
+                bytecode_header,
             )
             .unwrap_or_default()
         } else {
@@ -1012,7 +1003,8 @@ impl<C: ContextObject> Executable<C> {
                 .ok_or(ElfError::ValueOutOfBounds)?;
         }
         let text_section = get_section(elf, b".text")?;
-        if !text_section.vm_range().contains(&header.e_entry) {
+        let e_entry = header.e_entry;
+        if !text_section.vm_range().contains(&e_entry) {
             return Err(ElfError::EntrypointOutOfBounds);
         }
 

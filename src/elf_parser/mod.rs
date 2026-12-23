@@ -4,7 +4,7 @@ pub mod consts;
 pub mod types;
 
 use alloc::string::{String, ToString};
-use core::{fmt, mem, ops::Range, ptr, slice};
+use core::{fmt, mem, ops::Range, slice};
 
 use crate::{ArithmeticOverflow, ErrCheckedArithmetic};
 use {consts::*, types::*};
@@ -295,28 +295,6 @@ impl<'a> Elf64<'a> {
         }
         let file_header = unsafe { &*ptr.cast::<Elf64Ehdr>() };
         Ok((file_header_range, file_header))
-    }
-
-    /// Parses the file header at `elf_bytes[offset..]`, which, unlike with
-    /// [`Self::parse_file_header`], may be unaligned.
-    pub fn parse_file_header_unaligned(
-        elf_bytes: &[u8],
-        offset: usize,
-    ) -> Result<Elf64Ehdr, ElfParserError> {
-        // Safety: `Elf64Ehdr` is `repr(C)` and holds only integers, so every
-        // bit pattern is a valid `Elf64Ehdr`.
-        unsafe { Self::read_from_bytes_unaligned(elf_bytes, offset) }
-    }
-
-    /// Parses the program header at `elf_bytes[offset..]`, which may be
-    /// unaligned.
-    pub fn parse_program_header_unaligned(
-        elf_bytes: &[u8],
-        offset: usize,
-    ) -> Result<Elf64Phdr, ElfParserError> {
-        // Safety: `Elf64Phdr` is `repr(C)` and holds only integers, so every
-        // bit pattern is a valid `Elf64Phdr`.
-        unsafe { Self::read_from_bytes_unaligned(elf_bytes, offset) }
     }
 
     /// Parses the program header table.
@@ -612,23 +590,6 @@ impl<'a> Elf64<'a> {
         )
     }
 
-    /// Returns a copy of the `T` at `bytes[offset..]`, which may be unaligned.
-    ///
-    /// # Safety
-    ///
-    /// Every bit pattern must be a valid `T`.
-    unsafe fn read_from_bytes_unaligned<T>(
-        bytes: &[u8],
-        offset: usize,
-    ) -> Result<T, ElfParserError> {
-        let bytes = bytes
-            .get(offset..offset.err_checked_add(mem::size_of::<T>())?)
-            .ok_or(ElfParserError::OutOfBounds)?;
-        // Safety: `bytes` holds `size_of::<T>()` bytes, which the caller
-        // guarantees are a valid `T`, and `read_unaligned` needs no alignment.
-        Ok(unsafe { ptr::read_unaligned(bytes.as_ptr().cast::<T>()) })
-    }
-
     /// Returns the `&[T]` contained at `bytes[range]`
     pub fn slice_from_bytes<T: 'static>(
         bytes: &[u8],
@@ -671,9 +632,9 @@ impl<'a> Elf64<'a> {
         for program_header in self.program_header_table.iter() {
             let Elf64Phdr {
                 p_vaddr, p_memsz, ..
-            } = program_header;
+            } = *program_header;
 
-            if (*p_vaddr..p_vaddr.err_checked_add(*p_memsz)?).contains(&vaddr) {
+            if (p_vaddr..p_vaddr.err_checked_add(p_memsz)?).contains(&vaddr) {
                 return Ok(Some(program_header));
             }
         }

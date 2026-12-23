@@ -7,8 +7,7 @@ pub type Elf64Addr = u64;
 pub type Elf64Off = u64;
 pub type Elf64Section = u16;
 
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct ElfIdent {
     pub ei_mag: [u8; 4],
@@ -20,9 +19,8 @@ pub struct ElfIdent {
     pub ei_pad: [u8; 7],
 }
 
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
-#[repr(C)]
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C, packed)]
 pub struct Elf64Ehdr {
     pub e_ident: ElfIdent,
     pub e_type: Elf64Half,
@@ -40,9 +38,10 @@ pub struct Elf64Ehdr {
     pub e_shstrndx: Elf64Half,
 }
 
-#[derive(Debug, Clone)]
-#[cfg_attr(feature = "dev-context-only-utils", derive(PartialEq))]
-#[repr(C)]
+const _: () = assert!(core::mem::align_of::<Elf64Ehdr>() == 1);
+
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C, packed)]
 pub struct Elf64Phdr {
     pub p_type: Elf64Word,
     pub p_flags: Elf64Word,
@@ -53,6 +52,8 @@ pub struct Elf64Phdr {
     pub p_memsz: Elf64Xword,
     pub p_align: Elf64Xword,
 }
+
+const _: () = assert!(core::mem::align_of::<Elf64Phdr>() == 1);
 
 #[derive(Debug, Clone)]
 #[repr(C)]
