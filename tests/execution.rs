@@ -4815,6 +4815,41 @@ fn test_max_call_depth_zero() {
     }
 }
 
+#[cfg(all(feature = "std", not(target_os = "windows"), target_arch = "x86_64"))]
+#[test]
+fn test_jit_rejects_too_few_memory_regions() {
+    use solana_sbpf::{
+        memory_region::MemoryMapping,
+        vm::{CallFrame, EbpfVm, ExecutionMode},
+    };
+    let config = Config::default();
+    let executable = assemble::<TestContextObject>(
+        "
+        mov64 r0, 0
+        exit",
+        Arc::new(BuiltinProgram::new_loader(config.clone())),
+    )
+    .unwrap();
+    executable.jit_compile().unwrap();
+    let version = executable.get_sbpf_version();
+    let aligned_len = version.aligned_memory_regions();
+    for len in [0, aligned_len - 1] {
+        let mut context_object = TestContextObject::new(10);
+        context_object.memory_mapping = MemoryMapping::new(len, &config, version);
+        let mut vm = EbpfVm::new(
+            executable.get_loader().clone(),
+            version,
+            &mut context_object,
+            0,
+        );
+        let mut call_frames = vec![CallFrame::default(); 1];
+        let (_, result) =
+            vm.execute_program(&executable, &mut ExecutionMode::Jit, &mut call_frames);
+        let expected = ProgramResult::Err(EbpfError::InvalidMemoryRegion(len));
+        assert_eq!(format!("{result:?}"), format!("{expected:?}"));
+    }
+}
+
 #[test]
 fn test_access_violation_handler() {
     use solana_sbpf::test_utils::run_program;
