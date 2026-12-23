@@ -466,7 +466,7 @@ pub(crate) struct MappingHeader {
     /// The guest address past the last aligned slot.
     ///
     /// To be used to check whether a vm_addr falls into the aligned or unaligned case.
-    aligned_addr_end: u64,
+    pub(crate) aligned_addr_end: u64,
     /// log2 of `Config::aligned_region_size`, the size of the slots of the aligned regions
     pub(crate) virtual_address_bits: u32,
 }
@@ -690,8 +690,7 @@ impl MemoryMapping {
     #[inline(never)]
     fn load_unaligned<T: Pod + Into<u64>>(&self, vm_addr: u64) -> Option<u64> {
         let len = mem::size_of::<T>() as u64;
-        let (_index, region) = self.find_unaligned_region(vm_addr)?;
-        let buf = Self::map_unaligned_region(region, AccessType::Load, vm_addr, len)?;
+        let buf = self.map_unaligned(AccessType::Load, vm_addr, len)?;
         Some(unsafe { ptr::read_unaligned::<T>(buf.ptr().cast()) }.into())
     }
 
@@ -722,14 +721,26 @@ impl MemoryMapping {
     #[inline(never)]
     fn store_unaligned<T: Pod>(&self, value: T, vm_addr: u64) -> bool {
         let len = mem::size_of::<T>() as u64;
-        let Some((_index, region)) = self.find_unaligned_region(vm_addr) else {
-            return false;
-        };
-        let Some(buf) = Self::map_unaligned_region(region, AccessType::Store, vm_addr, len) else {
+        let Some(buf) = self.map_unaligned(AccessType::Store, vm_addr, len) else {
             return false;
         };
         unsafe { ptr::write_unaligned::<T>(buf.ptr_mut().cast(), value) };
         true
+    }
+
+    /// The host buffer for an access of `len` bytes at `vm_addr` within the unaligned regions, if
+    /// it is allowed.
+    ///
+    /// Does not consider the aligned regions, see [`Self::find_region`] for how the two relate.
+    #[inline(always)]
+    pub(crate) fn map_unaligned(
+        &self,
+        access_type: AccessType,
+        vm_addr: u64,
+        len: u64,
+    ) -> Option<HostBuffer> {
+        let (_index, region) = self.find_unaligned_region(vm_addr)?;
+        Self::map_unaligned_region(region, access_type, vm_addr, len)
     }
 
     /// Invokes [`ContextObject::handle_access_violation`], then loads `size_of::<T>()`
