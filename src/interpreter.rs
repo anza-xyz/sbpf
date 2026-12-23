@@ -72,13 +72,15 @@ macro_rules! throw_error {
 }
 
 macro_rules! check_pc {
-    ($self:expr, $next_pc:ident, $target_pc:expr) => {
-        if ebpf::is_pc_in_program($self.program, $target_pc as usize) {
-            $next_pc = $target_pc;
+    ($self:expr, $next_pc:ident, $target_pc:expr) => {{
+        let target_pc = $target_pc;
+        // Compare as `u64` so that the pc is not truncated on 32-bit hosts.
+        if target_pc < ($self.program.len() / ebpf::INSN_SIZE) as u64 {
+            $next_pc = target_pc;
         } else {
             throw_error!($self, EbpfError::CallOutsideTextSegment);
         }
-    };
+    }};
 }
 
 /// State of the interpreter during a debugging session

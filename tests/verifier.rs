@@ -28,6 +28,7 @@ use solana_sbpf::{
     assembler::assemble,
     assert_error, create_vm, ebpf,
     elf::Executable,
+    error::EbpfError,
     program::{BuiltinFunctionDefinition, BuiltinProgram, FunctionRegistry, SBPFVersion},
     test_syscalls,
     test_utils::TestContextObject,
@@ -313,7 +314,6 @@ fn test_verifier_err_jmp_out() {
 }
 
 #[test]
-#[should_panic(expected = "JumpOutOfCode(18446744073709551615, 1)")]
 fn test_verifier_err_jmp_out_start() {
     let executable = assemble::<TestContextObject>(
         "
@@ -323,7 +323,13 @@ fn test_verifier_err_jmp_out_start() {
         Arc::new(BuiltinProgram::new_mock()),
     )
     .unwrap();
-    executable.verify::<RequisiteVerifier>().unwrap();
+    assert!(matches!(
+        executable.verify::<RequisiteVerifier>(),
+        Err(EbpfError::VerifierError(VerifierError::JumpOutOfCode(
+            usize::MAX,
+            1
+        ))),
+    ));
 }
 
 #[test]

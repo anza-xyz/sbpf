@@ -4,7 +4,7 @@ pub mod consts;
 pub mod types;
 
 use alloc::string::{String, ToString};
-use core::{fmt, mem, ops::Range, slice};
+use core::{convert::TryFrom, fmt, mem, ops::Range, slice};
 
 use crate::{ArithmeticOverflow, ErrCheckedArithmetic};
 use {consts::*, types::*};
@@ -71,13 +71,24 @@ pub enum ElfParserError {
     NoDynamicStringTable,
 }
 
+/// Returns the range of `size` bytes at `offset`, fails if its end overflows or
+/// either bound does not fit in `usize`.
+fn checked_range(offset: u64, size: u64) -> Result<Range<usize>, ElfParserError> {
+    let end = offset.err_checked_add(size)?;
+    let start = usize::try_from(offset).map_err(|_| ElfParserError::OutOfBounds)?;
+    let end = usize::try_from(end).map_err(|_| ElfParserError::OutOfBounds)?;
+    Ok(start..end)
+}
+
 impl Elf64Phdr {
     /// Returns the byte range the section spans in the file.
-    pub fn file_range(&self) -> Option<Range<usize>> {
-        (self.p_type == PT_LOAD).then(|| {
-            let offset = self.p_offset as usize;
-            offset..offset.saturating_add(self.p_filesz as usize)
-        })
+    ///
+    /// Returns `Ok(None)` for segments which are not `PT_LOAD`, and
+    /// [`ElfParserError::OutOfBounds`] if the range does not fit in `usize`.
+    pub fn file_range(&self) -> Result<Option<Range<usize>>, ElfParserError> {
+        (self.p_type == PT_LOAD)
+            .then(|| checked_range(self.p_offset, self.p_filesz))
+            .transpose()
     }
 
     /// Returns the segment virtual address range.
@@ -94,11 +105,13 @@ impl Elf64Shdr {
     }
 
     /// Returns the byte range the section spans in the file.
-    pub fn file_range(&self) -> Option<Range<usize>> {
-        (self.sh_type != SHT_NOBITS).then(|| {
-            let offset = self.sh_offset as usize;
-            offset..offset.saturating_add(self.sh_size as usize)
-        })
+    ///
+    /// Returns `Ok(None)` for `SHT_NOBITS` sections, and
+    /// [`ElfParserError::OutOfBounds`] if the range does not fit in `usize`.
+    pub fn file_range(&self) -> Result<Option<Range<usize>>, ElfParserError> {
+        (self.sh_type != SHT_NOBITS)
+            .then(|| checked_range(self.sh_offset, self.sh_size))
+            .transpose()
     }
 
     /// Returns the virtual address range.
@@ -196,8 +209,8 @@ impl<'a> Elf64<'a> {
             }
             if program_header
                 .p_offset
-                .err_checked_add(program_header.p_filesz)? as usize
-                > elf_bytes.len()
+                .err_checked_add(program_header.p_filesz)?
+                > elf_bytes.len() as u64
             {
                 return Err(ElfParserError::OutOfBounds);
             }
@@ -209,9 +222,7 @@ impl<'a> Elf64<'a> {
             if section_header.sh_type == SHT_NOBITS {
                 continue;
             }
-            let section_range = section_header.sh_offset as usize
-                ..(section_header.sh_offset as usize)
-                    .err_checked_add(section_header.sh_size as usize)?;
+            let section_range = checked_range(section_header.sh_offset, section_header.sh_size)?;
             check_that_there_is_no_overlap(&section_range, &file_header_range)?;
             check_that_there_is_no_overlap(&section_range, &program_header_table_range)?;
             check_that_there_is_no_overlap(&section_range, &section_header_table_range)?;
@@ -303,13 +314,13 @@ impl<'a> Elf64<'a> {
         file_header_range: Range<usize>,
         file_header: &Elf64Ehdr,
     ) -> Result<(Range<usize>, &'a [Elf64Phdr]), ElfParserError> {
-        let program_header_table_range = file_header.e_phoff as usize
-            ..mem::size_of::<Elf64Phdr>()
-                .err_checked_mul(file_header.e_phnum as usize)?
-                .err_checked_add(file_header.e_phoff as usize)?;
+        let program_header_table_size =
+            mem::size_of::<Elf64Phdr>().err_checked_mul(file_header.e_phnum as usize)? as u64;
+        let program_header_table_range =
+            checked_range(file_header.e_phoff, program_header_table_size)?;
         check_that_there_is_no_overlap(&file_header_range, &program_header_table_range)?;
         let program_header_table =
-            Self::slice_from_bytes::<Elf64Phdr>(elf_bytes, program_header_table_range.clone())?;
+            Self::slice_from_bytes(elf_bytes, program_header_table_range.clone())?;
         Ok((program_header_table_range, program_header_table))
     }
 
@@ -320,14 +331,14 @@ impl<'a> Elf64<'a> {
         file_header: &Elf64Ehdr,
         program_header_table_range: Range<usize>,
     ) -> Result<(Range<usize>, &'a [Elf64Shdr]), ElfParserError> {
-        let section_header_table_range = file_header.e_shoff as usize
-            ..mem::size_of::<Elf64Shdr>()
-                .err_checked_mul(file_header.e_shnum as usize)?
-                .err_checked_add(file_header.e_shoff as usize)?;
+        let section_header_table_size =
+            mem::size_of::<Elf64Shdr>().err_checked_mul(file_header.e_shnum as usize)? as u64;
+        let section_header_table_range =
+            checked_range(file_header.e_shoff, section_header_table_size)?;
         check_that_there_is_no_overlap(&file_header_range, &section_header_table_range)?;
         check_that_there_is_no_overlap(&program_header_table_range, &section_header_table_range)?;
         let section_header_table =
-            Self::slice_from_bytes::<Elf64Shdr>(elf_bytes, section_header_table_range.clone())?;
+            Self::slice_from_bytes(elf_bytes, section_header_table_range.clone())?;
         Ok((section_header_table_range, section_header_table))
     }
 
@@ -408,7 +419,7 @@ impl<'a> Elf64<'a> {
                 break;
             }
 
-            if dyn_info.d_tag as usize >= DT_NUM {
+            if dyn_info.d_tag >= DT_NUM as u64 {
                 // we don't parse any reserved tags
                 continue;
             }
@@ -427,11 +438,11 @@ impl<'a> Elf64<'a> {
             return Ok(None);
         }
 
-        if self.dynamic_table[DT_RELENT as usize] as usize != mem::size_of::<Elf64Rel>() {
+        if self.dynamic_table[DT_RELENT as usize] != mem::size_of::<Elf64Rel>() as u64 {
             return Err(ElfParserError::InvalidDynamicSectionTable);
         }
 
-        let size = self.dynamic_table[DT_RELSZ as usize] as usize;
+        let size = self.dynamic_table[DT_RELSZ as usize];
         if size == 0 {
             return Err(ElfParserError::InvalidDynamicSectionTable);
         }
@@ -450,9 +461,9 @@ impl<'a> Elf64<'a> {
                 .find(|section_header| section_header.sh_addr == vaddr)
                 .ok_or(ElfParserError::InvalidDynamicSectionTable)?
                 .sh_offset
-        } as usize;
+        };
 
-        Self::slice_from_bytes(self.elf_bytes, offset..offset.err_checked_add(size)?)
+        Self::slice_from_bytes(self.elf_bytes, checked_range(offset, size)?)
             .map(Some)
             .map_err(|_| ElfParserError::InvalidDynamicSectionTable)
     }
@@ -483,14 +494,17 @@ impl<'a> Elf64<'a> {
         if section_header.sh_type != SHT_STRTAB {
             return Err(ElfParserError::InvalidSectionHeader);
         }
-        let offset_in_file =
-            (section_header.sh_offset as usize).err_checked_add(offset_in_section as usize)?;
-        let string_range = offset_in_file
-            ..(section_header.sh_offset as usize)
-                .err_checked_add(section_header.sh_size as usize)?
-                .min(offset_in_file.err_checked_add(maximum_length)?);
+        let start = section_header
+            .sh_offset
+            .err_checked_add(offset_in_section.into())?;
+        let end = section_header
+            .sh_offset
+            .err_checked_add(section_header.sh_size)?
+            .min(start.err_checked_add(maximum_length as u64)?);
+        let start = usize::try_from(start).map_err(|_| ElfParserError::OutOfBounds)?;
+        let end = usize::try_from(end).map_err(|_| ElfParserError::OutOfBounds)?;
         let unterminated_string_bytes = elf_bytes
-            .get(string_range)
+            .get(start..end)
             .ok_or(ElfParserError::OutOfBounds)?;
         unterminated_string_bytes
             .iter()
@@ -570,10 +584,7 @@ impl<'a> Elf64<'a> {
             p_offset, p_filesz, ..
         }: &Elf64Phdr,
     ) -> Result<&'a [T], ElfParserError> {
-        Self::slice_from_bytes(
-            bytes,
-            (p_offset as usize)..(p_offset as usize).err_checked_add(p_filesz as usize)?,
-        )
+        Self::slice_from_bytes(bytes, checked_range(p_offset, p_filesz)?)
     }
 
     /// Returns the `&[T]` contained in the section data described by the given
@@ -584,10 +595,7 @@ impl<'a> Elf64<'a> {
             sh_offset, sh_size, ..
         }: &Elf64Shdr,
     ) -> Result<&'a [T], ElfParserError> {
-        Self::slice_from_bytes(
-            bytes,
-            (sh_offset as usize)..(sh_offset as usize).err_checked_add(sh_size as usize)?,
-        )
+        Self::slice_from_bytes(bytes, checked_range(sh_offset, sh_size)?)
     }
 
     /// Returns the `&[T]` contained at `bytes[range]`

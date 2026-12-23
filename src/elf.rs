@@ -33,6 +33,7 @@ use alloc::{
 };
 use byteorder::{ByteOrder, LittleEndian};
 use core::{
+    convert::TryFrom,
     fmt::Debug,
     mem::{self, offset_of},
     ops::Range,
@@ -593,12 +594,12 @@ impl<C: ContextObject> Executable<C> {
             )
         } else {
             (
-                program_header_table[0].file_range().unwrap_or_default(),
+                program_header_table[0].file_range()?.unwrap_or_default(),
                 &program_header_table[1],
             )
         };
         let text_section_vaddr = bytecode_header.p_vaddr;
-        let text_section_range = bytecode_header.file_range().unwrap_or_default();
+        let text_section_range = bytecode_header.file_range()?.unwrap_or_default();
 
         if !bytecode_header.vm_range().contains(
             &file_header
@@ -711,11 +712,15 @@ impl<C: ContextObject> Executable<C> {
             if symbol.st_info & STT_FUNC == 0 {
                 continue;
             }
-            let target_pc = symbol
-                .st_value
-                .saturating_sub(bytecode_header.p_vaddr)
-                .checked_div(ebpf::INSN_SIZE as u64)
-                .unwrap_or_default() as usize;
+            let Ok(target_pc) = usize::try_from(
+                symbol
+                    .st_value
+                    .saturating_sub(bytecode_header.p_vaddr)
+                    .checked_div(ebpf::INSN_SIZE as u64)
+                    .unwrap_or_default(),
+            ) else {
+                continue;
+            };
             let Ok(name) = Elf64::get_string_in_section(
                 elf_bytes,
                 symbol_names_section_header,
@@ -800,7 +805,7 @@ impl<C: ContextObject> Executable<C> {
             ro_storage: RoStorage::Reconstructed(ro_section),
             ro_section_vaddr: ebpf::MM_REGION_SIZE,
             text_section_vaddr,
-            text_section_range: text_section.file_range().unwrap_or_default(),
+            text_section_range: text_section.file_range()?.unwrap_or_default(),
             entry_pc,
             function_registry,
             loader,
@@ -883,14 +888,10 @@ impl<C: ContextObject> Executable<C> {
         }
 
         for section_header in elf.section_header_table().iter() {
-            let start = section_header.sh_offset as usize;
-            let end = section_header
-                .sh_offset
-                .checked_add(section_header.sh_size)
-                .ok_or(ElfError::ValueOutOfBounds)? as usize;
-            let _ = elf_bytes
-                .get(start..end)
-                .ok_or(ElfError::ValueOutOfBounds)?;
+            let end = section_header.sh_offset.checked_add(section_header.sh_size);
+            if !end.is_some_and(|end| end <= elf_bytes.len() as u64) {
+                return Err(ElfError::ValueOutOfBounds);
+            }
         }
         let text_section = get_section(elf, b".text")?;
         if !text_section.vm_range().contains(&header.e_entry) {
@@ -935,10 +936,11 @@ impl<C: ContextObject> Executable<C> {
             }
 
             let section_data = elf_bytes
-                .get(section_header.file_range().unwrap_or_default())
+                .get(section_header.file_range()?.unwrap_or_default())
                 .ok_or(ElfError::ValueOutOfBounds)?;
 
-            let section_addr = section_addr as usize;
+            let section_addr =
+                usize::try_from(section_addr).map_err(|_| ElfError::ValueOutOfBounds)?;
             lowest_addr = lowest_addr.min(section_addr);
             highest_addr = highest_addr.max(section_addr.saturating_add(section_data.len()));
             ro_fill_length = ro_fill_length.saturating_add(section_data.len());
@@ -976,7 +978,7 @@ impl<C: ContextObject> Executable<C> {
         // Fixup all program counter relative call instructions
         let config = loader.get_config();
         let text_bytes = elf_bytes
-            .get_mut(text_section.file_range().unwrap_or_default())
+            .get_mut(text_section.file_range()?.unwrap_or_default())
             .ok_or(ElfError::ValueOutOfBounds)?;
         let instruction_count = text_bytes
             .len()
@@ -1012,7 +1014,8 @@ impl<C: ContextObject> Executable<C> {
 
         // Fixup all the relocations in the relocation section if exists
         for relocation in elf.dynamic_relocations_table().unwrap_or_default().iter() {
-            let r_offset = relocation.r_offset as usize;
+            let r_offset =
+                usize::try_from(relocation.r_offset).map_err(|_| ElfError::ValueOutOfBounds)?;
 
             match BpfRelocationType::from_x86_relocation_type(relocation.r_type()) {
                 Some(BpfRelocationType::R_Bpf_64_64) => {
@@ -1074,7 +1077,7 @@ impl<C: ContextObject> Executable<C> {
                     let imm_offset = r_offset.saturating_add(BYTE_OFFSET_IMMEDIATE);
 
                     if text_section
-                        .file_range()
+                        .file_range()?
                         .unwrap_or_default()
                         .contains(&r_offset)
                     {

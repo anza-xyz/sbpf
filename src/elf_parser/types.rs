@@ -1,5 +1,7 @@
 #![allow(missing_docs)]
 
+// Align to 8 bytes because `u64` may only be 4-byte aligned on 32-bit hosts.
+
 pub type Elf64Half = u16;
 pub type Elf64Word = u32;
 pub type Elf64Xword = u64;
@@ -20,7 +22,7 @@ pub struct ElfIdent {
 }
 
 #[derive(Debug, Clone)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Elf64Ehdr {
     pub e_ident: ElfIdent,
     pub e_type: Elf64Half,
@@ -39,7 +41,7 @@ pub struct Elf64Ehdr {
 }
 
 #[derive(Debug, Clone)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Elf64Phdr {
     pub p_type: Elf64Word,
     pub p_flags: Elf64Word,
@@ -52,7 +54,7 @@ pub struct Elf64Phdr {
 }
 
 #[derive(Debug, Clone)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Elf64Shdr {
     pub sh_name: Elf64Word,
     pub sh_type: Elf64Word,
@@ -67,7 +69,7 @@ pub struct Elf64Shdr {
 }
 
 #[derive(Debug, Clone)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Elf64Sym {
     pub st_name: Elf64Word,
     pub st_info: u8,
@@ -78,14 +80,14 @@ pub struct Elf64Sym {
 }
 
 #[derive(Debug, Clone)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Elf64Dyn {
     pub d_tag: Elf64Xword,
     pub d_val: Elf64Xword,
 }
 
 #[derive(Debug, Clone)]
-#[repr(C)]
+#[repr(C, align(8))]
 pub struct Elf64Rel {
     pub r_offset: Elf64Addr,
     pub r_info: Elf64Xword,

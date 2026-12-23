@@ -138,7 +138,7 @@ pub struct Config {
     /// Allowed [SBPFVersion]s
     pub enabled_sbpf_versions: core::ops::RangeInclusive<SBPFVersion>,
     /// Size of the slots of the aligned regions of a [`MemoryMapping`], a power of two
-    pub aligned_region_size: usize,
+    pub aligned_region_size: u64,
 }
 
 impl Config {
@@ -160,7 +160,7 @@ impl Default for Config {
             noop_instruction_rate: 256,
             sanitize_user_provided_values: true,
             enabled_sbpf_versions: SBPFVersion::V0..=SBPFVersion::V4,
-            aligned_region_size: ebpf::MM_REGION_SIZE as usize,
+            aligned_region_size: ebpf::MM_REGION_SIZE,
         }
     }
 }

@@ -482,7 +482,7 @@ impl MappingHeader {
     #[inline(always)]
     fn slot_size(&self) -> u64 {
         let bits = self.virtual_address_bits;
-        // SAFETY: `bits` is the `trailing_zeros` of a non-zero `usize`.
+        // SAFETY: `bits` is the `trailing_zeros` of a non-zero `u64`.
         unsafe { core::hint::assert_unchecked(bits < u64::BITS) };
         1u64.wrapping_shl(bits)
     }
@@ -1631,7 +1631,7 @@ mod test {
     fn test_aligned_initialize() {
         for region_size in [128 * 1024 * 1024, 256 * 1024 * 1024] {
             let config = Config {
-                aligned_region_size: region_size as usize,
+                aligned_region_size: region_size,
                 ..Config::default()
             };
             let mut mem1 = [1u8; 4];
@@ -1669,7 +1669,7 @@ mod test {
     fn test_aligned_find_region() {
         for region_size in [128 * 1024 * 1024, 256 * 1024 * 1024] {
             let config = Config {
-                aligned_region_size: region_size as usize,
+                aligned_region_size: region_size,
                 ..Config::default()
             };
             let mem1 = [1u8; 4];
@@ -1705,7 +1705,7 @@ mod test {
     fn test_aligned_replace_region_slots() {
         for region_size in [128 * 1024 * 1024, 256 * 1024 * 1024] {
             let config = Config {
-                aligned_region_size: region_size as usize,
+                aligned_region_size: region_size,
                 ..Config::default()
             };
             let mem1 = [1u8; 4];
@@ -1935,7 +1935,7 @@ mod test {
         let mem4 = b"innit?";
         for region_size in [128 * 1024 * 1024, 256 * 1024 * 1024] {
             let config = Config {
-                aligned_region_size: region_size as usize,
+                aligned_region_size: region_size,
                 ..Config::default()
             };
             let regions = vec![
