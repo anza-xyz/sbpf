@@ -322,7 +322,7 @@ pub(super) use frame_disp;
 ///
 /// These fields can be referred at any time in guest code with `[BYTE frame_disp!(field) + rbp]` or
 /// `[frame_disp!(DWORD field) + rbp]` depending on the field offset.
-#[repr(C, align(16))]
+#[repr(C)]
 pub(super) struct Frame {
     /// [`host::translate_load`] for the [`ContextObject`] of the VM.
     pub(super) translate_load: *const u8,
@@ -382,14 +382,16 @@ pub(super) fn entry_point(out: &mut Asm, base: u32) -> u32 {
     // instruction to execute.
     let start = address(out, base, true);
     let after_dispatch = out.new_dynamic_label();
-    let frame_size = i32::try_from(std::mem::size_of::<Frame>()).unwrap();
+    const FRAME_SIZE: i32 = std::mem::size_of::<Frame>() as i32;
+    let reserved_size = i32::try_from(std::mem::size_of::<Frame>().next_multiple_of(16)).unwrap();
     x64asm!(out
         ; push rbp
         ; mov rbp, rsp
-        ; sub rsp, frame_size
+        ; sub rsp, reserved_size
         ; push rcx
-        ; lea rdi, [rbp + frame_size.wrapping_neg()]
-        ; mov ecx, frame_size / 8
+        ; lea rdi, [rbp + FRAME_SIZE.wrapping_neg()]
+        ;; const { assert!(FRAME_SIZE % 8 == 0) }
+        ; mov ecx, FRAME_SIZE / 8
         ; rep movsq // SYSV ABI: The direction flag is clear on function entry.
         // `exit` jumps to `after_dispatch` from whatever depth of internal calls it's at.
         ; lea rdi, [ => after_dispatch ]
