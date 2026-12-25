@@ -164,6 +164,8 @@ pub struct Analysis<'a> {
     pub entrypoint: usize,
     /// Virtual CfgNode that reaches all functions
     pub super_root: usize,
+    /// Targets of internal calls, which are referenced by name even without a CFG edge
+    call_targets: BTreeSet<usize>,
     /// Data flow edges (the keys are DfgEdge sources)
     pub dfg_forward_edges: BTreeMap<DfgNode, BTreeSet<DfgEdge>>,
     /// Data flow edges (the keys are DfgEdge destinations)
@@ -214,6 +216,7 @@ impl<'a> Analysis<'a> {
             topological_order: Vec::new(),
             entrypoint: executable.get_entrypoint_instruction_offset(),
             super_root: insn_ptr,
+            call_targets: BTreeSet::new(),
             dfg_forward_edges: BTreeMap::new(),
             dfg_reverse_edges: BTreeMap::new(),
         };
@@ -269,6 +272,7 @@ impl<'a> Analysis<'a> {
                             .map(|(_function_name, target_pc)| target_pc)
                     };
                     if let Some(target_pc) = target_pc {
+                        self.call_targets.insert(target_pc);
                         self.cfg_nodes.entry(insn.ptr + 1).or_default();
                         self.cfg_nodes.entry(target_pc).or_default();
                         let destinations = if flatten_call_graph {
@@ -473,7 +477,10 @@ impl<'a> Analysis<'a> {
     ) -> core::fmt::Result {
         if let Some(cfg_node) = self.cfg_nodes.get(&pc) {
             let is_function = self.functions.contains_key(&pc);
-            if is_function || cfg_node.sources != vec![*last_basic_block] {
+            if is_function
+                || self.call_targets.contains(&pc)
+                || cfg_node.sources != vec![*last_basic_block]
+            {
                 if is_function && !suppress_extra_newlines {
                     writeln!(output)?;
                 }
@@ -557,7 +564,7 @@ impl<'a> Analysis<'a> {
         &self,
     ) -> impl Iterator<Item = (core::ops::Range<usize>, usize, &CfgNode)> + '_ {
         let mut function_iter = self.functions.keys().peekable();
-        let mut function_start = *function_iter.next().unwrap();
+        let mut function_start = function_iter.next().copied().unwrap_or_default();
         self.cfg_nodes
             .iter()
             .map(move |(cfg_node_start, cfg_node)| {

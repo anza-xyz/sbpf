@@ -564,3 +564,12 @@ fn function_start_falls_through_into_next_basic_block() {
     assert_eq!(analysis.cfg_nodes[&0].destinations, vec![1]);
     assert_eq!(analysis.cfg_nodes[&1].sources, vec![0, 1]);
 }
+
+#[test]
+fn test_empty_program() {
+    let executable = executable(&[], SBPFVersion::V3);
+    let analysis = Analysis::from_executable(&executable).unwrap();
+    assert_eq!(analysis.iter_cfg_by_function().count(), 0);
+    let mut dot = String::new();
+    analysis.visualize_graphically(&mut dot, None).unwrap();
+}
