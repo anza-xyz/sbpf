@@ -324,9 +324,10 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
         if config.noop_instruction_rate != 0 {
             code_length_estimate += code_length_estimate / config.noop_instruction_rate as usize;
         }
-        if let Some(q) = pc.checked_div(config.instruction_meter_checkpoint_distance) {
-            code_length_estimate += q * MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT;
-        }
+        let checkpoint_count = pc
+            .checked_div(config.instruction_meter_checkpoint_distance)
+            .unwrap_or(pc);
+        code_length_estimate += checkpoint_count * MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT;
         // Relative jump destinations limit the maximum output size
         debug_assert!(code_length_estimate < (i32::MAX as usize));
 
@@ -374,7 +375,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
             self.result.pc_section_mut()[self.pc] = self.offset_in_text_section as u32;
 
             // Regular instruction meter checkpoints to prevent long linear runs from exceeding their budget
-            if self.last_instruction_meter_validation_pc + self.config.instruction_meter_checkpoint_distance <= self.pc {
+            if self.last_instruction_meter_validation_pc.saturating_add(self.config.instruction_meter_checkpoint_distance) <= self.pc {
                 self.emit_validate_instruction_count(Some(self.pc));
             }
 
