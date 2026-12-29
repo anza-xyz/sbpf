@@ -139,7 +139,7 @@ pub(super) use insn::{
 pub(super) use relocation::{
     TemplateRelocation, TemplateRelocationKind, MAX_JIT_TEMPLATE_SIZE, MAX_RELOCATIONS,
 };
-use supporting_code::SupportingCode;
+pub(super) use supporting_code::SupportingCode;
 
 /// Declare a function or a function pointer type with the ABI of the host functions that the
 /// generated code calls.
@@ -167,17 +167,20 @@ pub(super) enum IslandEntry {
     InvalidCallTarget,
     /// Terminate for an invalid instruction.
     SigInvalidInsn,
+    /// Terminate for a division by zero.
+    SigDivideByZero,
     /// Terminate as the instruction meter is exceeded.
     SigMeterExceeded,
 }
 
 impl IslandEntry {
-    pub(super) const COUNT: usize = 3;
+    pub(super) const COUNT: usize = 4;
 
     /// The entry that the global label `name` refers to.
     pub(super) fn of_global(name: &str) -> Option<Self> {
         match name {
             "sig_invalid_insn" => Some(Self::SigInvalidInsn),
+            "sig_divide_by_zero" => Some(Self::SigDivideByZero),
             "sig_meter_exceeded" => Some(Self::SigMeterExceeded),
             _ => None,
         }
@@ -192,6 +195,8 @@ pub(super) type IslandEntries = [usize; IslandEntry::COUNT];
 pub(super) fn map_interpreter(len: usize) -> Mapping {
     Mapping::sub2g(len)
 }
+
+const SUPPORTS_ALIGNMENT: usize = 16;
 
 /// The interpreter steps are 128 bytes.
 pub(super) const INTERPRETER_STEP_SIZE_LOG2: u8 = 7;

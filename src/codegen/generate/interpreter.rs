@@ -1,10 +1,9 @@
 //! Generation of the interpreter.
 
-use super::{Generator, LabelRelocs, PatchFields, TemplateOpcode};
-use crate::codegen::arch::{self, TemplateRelocationKind};
+use super::{patch_relative, Generator, LabelRelocs, PatchFields, TemplateOpcode};
+use crate::codegen::arch::{self, SupportingCode, TemplateRelocationKind};
 use crate::memory_management::{Mapping, ReadExecute};
 use crate::program::SBPFVersion;
-use dynasmrt::relocations::{Relocation, RelocationKind};
 use dynasmrt::DynamicLabel;
 use std::sync::LazyLock;
 
@@ -14,11 +13,13 @@ pub(in crate::codegen) fn interpreter_step(
     version: SBPFVersion,
     opcode: TemplateOpcode,
 ) -> *const u8 {
-    &interpreter(version).steps[InterpreterGenerator::step_offset(opcode)]
+    &interpreter(version).code[InterpreterGenerator::step_offset(opcode)]
 }
 
 pub(in crate::codegen) struct Interpreter {
-    pub(in crate::codegen) steps: Mapping<ReadExecute>,
+    /// The steps, followed by the supporting code they call.
+    pub(in crate::codegen) code: Mapping<ReadExecute>,
+    pub(in crate::codegen) supports: SupportingCode,
 }
 
 /// Generates the interpreter.
@@ -31,7 +32,9 @@ pub(in crate::codegen) struct InterpreterGenerator {
     relocs: LabelRelocs<arch::Relocation>,
     /// Location of the latest island entries.
     island: Option<arch::IslandEntries>,
+    supports: Option<SupportingCode>,
     offset: usize,
+    limit: usize,
     version: SBPFVersion,
     opcode: TemplateOpcode,
 }
@@ -39,6 +42,8 @@ pub(in crate::codegen) struct InterpreterGenerator {
 impl InterpreterGenerator {
     pub(in crate::codegen) const STEP_SIZE_LOG2: u8 = arch::INTERPRETER_STEP_SIZE_LOG2;
     pub(in crate::codegen) const STEP_TABLE_SIZE: usize = 0x1_0000 * (1 << Self::STEP_SIZE_LOG2);
+    const SUPPORTS: usize = Self::STEP_TABLE_SIZE;
+    const SUPPORTS_CAPACITY: usize = 16 * 1024;
 
     /// Offset into the `buffer` for this opcode.
     fn step_offset(opcode: TemplateOpcode) -> usize {
@@ -50,33 +55,50 @@ impl InterpreterGenerator {
         self.buffer.as_ptr()
     }
 
-    fn new(version: SBPFVersion, buffer: Mapping) -> Self {
-        assert_eq!(buffer.len(), Self::STEP_TABLE_SIZE);
+    fn new(version: SBPFVersion) -> Self {
+        let mut buffer = arch::map_interpreter(Self::SUPPORTS + Self::SUPPORTS_CAPACITY);
+        buffer.fill(arch::TRAP_FILL);
         Self {
             version,
             buffer,
             relocs: LabelRelocs::new(),
             island: None,
+            supports: None,
             offset: 0,
+            limit: 0,
             opcode: TemplateOpcode(0),
         }
+    }
+
+    fn generate_at<T>(
+        &mut self,
+        start: usize,
+        capacity: usize,
+        generate: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.offset = start;
+        self.limit = start.checked_add(capacity).unwrap();
+        let result = generate(self);
+        self.relocs
+            .resolve(&mut self.buffer[start..self.offset], start);
+        result
     }
 }
 
 impl Generator for InterpreterGenerator {
     fn extend(&mut self, buffer: &[u8]) {
-        let step_capacity = 1usize << Self::STEP_SIZE_LOG2;
-        let remaining_capacity = step_capacity
-            .checked_sub(self.offset % step_capacity)
-            .unwrap();
-        assert!(buffer.len() <= remaining_capacity, "step is too long!");
         let end = self.offset.checked_add(buffer.len()).unwrap();
+        assert!(end <= self.limit, "step or supporting code is too long!");
         self.buffer[self.offset..end].copy_from_slice(buffer);
         self.offset = end;
     }
 
     fn offset(&self) -> usize {
         self.offset
+    }
+
+    fn global_label(&mut self, name: &'static str) {
+        self.relocs.global_label(name, self.offset);
     }
 
     fn global_reloc(
@@ -87,24 +109,21 @@ impl Generator for InterpreterGenerator {
         ref_offset: u8,
         kind: u8,
     ) {
-        let entry = arch::IslandEntry::of_global(name)
-            .unwrap_or_else(|| panic!("global reference to an unknown symbol {}", name));
-        let island = self
-            .island
-            .expect("the island precedes the code that refers to it");
-        let target = island[entry as usize];
-        let patch =
-            PatchFields::<arch::Relocation>::new(target_offset, field_offset, ref_offset, kind)
-                .at(self.offset);
-        assert!(
-            matches!(patch.relocation.kind(), RelocationKind::Relative),
-            "unsupported relocation"
-        );
-        let base = self.buffer.as_ptr() as usize;
-        let field = &mut self.buffer[patch.range(0)];
-        patch
-            .patch(field, base, target)
-            .expect("island out of reach of the interpreter");
+        let target = if name == "supports" {
+            // The offsets of the supports are from the start of the `buffer`.
+            0
+        } else if let Some(target) = self.relocs.global(name) {
+            target
+        } else {
+            let entry = arch::IslandEntry::of_global(name)
+                .unwrap_or_else(|| panic!("global reference to an unknown symbol {}", name));
+            let island = self
+                .island
+                .expect("the island precedes the code that refers to it");
+            island[entry as usize]
+        };
+        let patch = PatchFields::new(target_offset, field_offset, ref_offset, kind).at(self.offset);
+        patch_relative(&mut self.buffer, patch, target);
     }
 
     fn template_reloc(&mut self, _: TemplateRelocationKind, _: isize, _: u8, _: u8, _: u8) {
@@ -139,6 +158,12 @@ impl Generator for InterpreterGenerator {
         self.opcode
     }
 
+    fn supports(&self) -> &SupportingCode {
+        self.supports
+            .as_ref()
+            .expect("the supporting code is generated ahead of the steps")
+    }
+
     fn bpf_taken_branch(&mut self, next_insn_in_temp: bool) {
         arch::interpreter_taken_branch(self, next_insn_in_temp);
     }
@@ -162,32 +187,29 @@ pub(in crate::codegen) fn interpreter(version: SBPFVersion) -> &'static Interpre
 }
 
 fn generate_interpreter(version: SBPFVersion) -> Interpreter {
-    let buffer = arch::map_interpreter(InterpreterGenerator::STEP_TABLE_SIZE);
-    let mut generator = InterpreterGenerator::new(version, buffer);
-    // The space after the code of a step traps if it is ever executed.
-    generator.buffer.fill(arch::TRAP_FILL);
+    let mut generator = InterpreterGenerator::new(version);
+    let supports = generator.generate_at(
+        InterpreterGenerator::SUPPORTS,
+        InterpreterGenerator::SUPPORTS_CAPACITY,
+        SupportingCode::generate,
+    );
+    generator.supports = Some(supports);
     for opcode in TemplateOpcode::all() {
         let step_start = InterpreterGenerator::step_offset(opcode);
         generator.opcode = opcode;
-        generator.offset = step_start;
-        if opcode.op() == 0 {
-            let start = generator.offset;
-            generator.island =
-                Some(arch::island(&mut generator).map(|entry| start.wrapping_add(entry)));
-        }
-        arch::bpf_insn(&mut generator);
-        arch::interpreter_dispatch(&mut generator);
-        let step_len = generator.offset.checked_sub(step_start).unwrap();
-        assert!(
-            step_len <= 1 << InterpreterGenerator::STEP_SIZE_LOG2,
-            "step for {:#x} is too long",
-            opcode.0
-        );
-        let step = &mut generator.buffer[step_start..generator.offset];
-        generator.relocs.resolve(step, step_start);
+        let capacity = 1 << InterpreterGenerator::STEP_SIZE_LOG2;
+        generator.generate_at(step_start, capacity, |generator| {
+            if opcode.op() == 0 {
+                generator.island =
+                    Some(arch::island(generator).map(|entry| step_start.wrapping_add(entry)));
+            }
+            arch::bpf_insn(generator);
+            arch::interpreter_dispatch(generator);
+        });
     }
 
     Interpreter {
-        steps: generator.buffer.protect(),
+        code: generator.buffer.protect(),
+        supports: generator.supports.unwrap(),
     }
 }

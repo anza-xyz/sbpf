@@ -85,6 +85,9 @@ pub struct JitTemplates<const SIZE: usize> {
     pub(super) code: Box<[[u8; SIZE]; NUM_TEMPLATES]>,
     pub(super) relocations: Box<[[TemplateRelocation; MAX_RELOCATIONS]; NUM_TEMPLATES]>,
     pub(super) island_entries: arch::IslandEntries,
+    supports: arch::SupportingCode,
+    /// The machine code of `supports`, which the JIT output starts with.
+    supports_code: Box<[u8]>,
 }
 
 /// The result of [`JitTemplates::analyze`].
@@ -118,7 +121,7 @@ const MAX_START_PADDING_LENGTH: usize = 256;
 const MAX_RANDOM_KEY: u32 = 1 << 28;
 
 impl<const SIZE: usize> JitTemplates<SIZE> {
-    pub(super) fn empty() -> Self {
+    pub(super) fn empty(supports: arch::SupportingCode, supports_code: Box<[u8]>) -> Self {
         let layout = TemplateLayout {
             bytes: 0,
             num_relocations: 0,
@@ -140,6 +143,8 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
                 .try_into()
                 .unwrap(),
             island_entries: [0; arch::IslandEntry::COUNT],
+            supports,
+            supports_code,
         }
     }
 
@@ -148,11 +153,16 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
         self.island_entries.map(|entry| start.wrapping_add(entry))
     }
 
+    pub(super) fn supports(&self) -> &arch::SupportingCode {
+        &self.supports
+    }
+
     fn builder(&mut self, index: usize) -> TemplateBuilder<'_, SIZE> {
         TemplateBuilder {
             layout: &mut self.layouts[index],
             code: &mut self.code[index],
             relocations: &mut self.relocations[index],
+            supports: &self.supports,
         }
     }
 
@@ -188,8 +198,9 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
 
         let mut pc_section = Vec::with_capacity(program.len());
         // The entries of the latest island, which the instructions emitted after it refer to.
-        let mut latest_island = self.island_at(0);
-        let mut position = self.layouts[ISLAND_TEMPLATE].len();
+        let mut position = self.supports_code.len();
+        let mut latest_island = self.island_at(position);
+        position = position.wrapping_add(self.layouts[ISLAND_TEMPLATE].len());
         let mut next_island = arch::ISLAND_INTERVAL;
         position = position
             .wrapping_add(start_padding.wrapping_mul(self.aux_layout(AuxTemplate::Noop).len()));
@@ -279,6 +290,7 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
             off: 0,
             random_key,
         };
+        self.emit_supports(text, &mut at);
         self.emit_island(text, &mut at);
         for _ in 0..start_padding {
             self.emit_aux(text, &mut at, AuxTemplate::Noop);
@@ -334,6 +346,15 @@ impl<const SIZE: usize> JitTemplates<SIZE> {
         self.emit(text, at, ISLAND_TEMPLATE);
     }
 
+    fn emit_supports(&self, text: &mut [u8], at: &mut Instantiation) {
+        assert_eq!(
+            at.position, 0,
+            "the offsets in `supports` are from the start"
+        );
+        at.position = self.supports_code.len();
+        text[..at.position].copy_from_slice(&self.supports_code);
+    }
+
     /// Write the `template` to `text`, see `emit`.
     #[inline(always)]
     fn emit_aux(&self, text: &mut [u8], at: &mut Instantiation, template: AuxTemplate) {
@@ -374,6 +395,7 @@ pub(super) struct TemplateBuilder<'a, const SIZE: usize> {
     pub(super) layout: &'a mut TemplateLayout,
     pub(super) code: &'a mut [u8; SIZE],
     pub(super) relocations: &'a mut [TemplateRelocation; arch::MAX_RELOCATIONS],
+    pub(super) supports: &'a arch::SupportingCode,
 }
 
 impl<const SIZE: usize> TemplateBuilder<'_, SIZE> {

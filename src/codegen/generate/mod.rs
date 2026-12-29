@@ -6,10 +6,10 @@ mod jit;
 pub(super) use interpreter::{interpreter, interpreter_step, InterpreterGenerator};
 pub use jit::jit_templates;
 
-use super::arch::TemplateRelocationKind;
+use super::arch::{self, TemplateRelocationKind};
 use crate::ebpf;
 use crate::program::SBPFVersion;
-use dynasmrt::components::{LabelRegistry, PatchLoc, RelocRegistry};
+use dynasmrt::components::{LabelRegistry, PatchLoc, RelocRegistry, StaticLabel};
 use dynasmrt::relocations::{Relocation, RelocationKind};
 use dynasmrt::{AssemblyOffset, DynamicLabel};
 
@@ -115,6 +115,15 @@ impl<R: Relocation + Copy> LabelRelocs<R> {
         self.labels.define_dynamic(id, AssemblyOffset(at)).unwrap()
     }
 
+    fn global_label(&mut self, name: &'static str, at: usize) {
+        self.labels.define_global(name, AssemblyOffset(at)).unwrap()
+    }
+
+    fn global(&self, name: &'static str) -> Option<usize> {
+        let label = StaticLabel::global(name);
+        self.labels.resolve_static(&label).ok().map(|at| at.0)
+    }
+
     fn dynamic_reloc(&mut self, at: usize, id: DynamicLabel, patch: PatchFields<R>) {
         self.relocs.add_dynamic(id, patch.at(at));
     }
@@ -166,6 +175,18 @@ impl<R: Relocation + Copy> PatchFields<R> {
     }
 }
 
+fn patch_relative(code: &mut [u8], patch: PatchLoc<arch::Relocation>, target: usize) {
+    assert!(
+        matches!(patch.relocation.kind(), RelocationKind::Relative),
+        "unsupported relocation"
+    );
+    let base = code.as_ptr() as usize;
+    let field = &mut code[patch.range(0)];
+    patch
+        .patch(field, base, target)
+        .expect("global out of reach");
+}
+
 /// Customization of how the templates and the interpreter code is generated.
 pub(super) trait Generator {
     fn extend(&mut self, buffer: &[u8]);
@@ -182,10 +203,21 @@ pub(super) trait Generator {
     fn push_i32(&mut self, value: i32) {
         self.extend(&value.to_le_bytes());
     }
+    #[cfg(feature = "tracer")]
+    fn push_i64(&mut self, value: i64) {
+        self.extend(&value.to_le_bytes());
+    }
     #[cfg_attr(not(target_arch = "aarch64"), expect(dead_code))]
     fn push_u32(&mut self, value: u32) {
         self.extend(&value.to_le_bytes());
     }
+    fn align(&mut self, alignment: usize, with: u8) {
+        while !self.offset().is_multiple_of(alignment) {
+            self.extend(&[with]);
+        }
+    }
+    /// Takes precedence over the island for the code that follows.
+    fn global_label(&mut self, name: &'static str);
     fn global_reloc(
         &mut self,
         name: &'static str,
@@ -221,6 +253,7 @@ pub(super) trait Generator {
     /// The SBPF version the code is generated for.
     fn version(&self) -> SBPFVersion;
     fn opcode(&self) -> TemplateOpcode;
+    fn supports(&self) -> &arch::SupportingCode;
 
     /// Generate the code for a taken branch. `next_insn_in_temp` tells whether `RTEMP` still has
     /// the address of the next instruction (from `load_next_insn_addr`).
