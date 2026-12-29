@@ -4772,7 +4772,6 @@ fn test_parrot_compile_cached() {
 #[test]
 fn test_max_call_depth_zero() {
     use solana_sbpf::vm::{CallFrame, ExecutionMode};
-    // FIXME: The interpreter panics.
     let config = Config {
         max_call_depth: 0,
         ..Config::default()
@@ -4782,36 +4781,86 @@ fn test_max_call_depth_zero() {
         call function_foo
         exit
         function_foo:
+        mov64 r0, 42
+        exit",
+        Arc::new(BuiltinProgram::new_loader(config.clone())),
+    )
+    .unwrap();
+    let no_call_executable = assemble::<TestContextObject>(
+        "
+        mov64 r0, 7
         exit",
         Arc::new(BuiltinProgram::new_loader(config)),
     )
     .unwrap();
-    for (name, mode) in [
-        ("jit", ExecutionMode::Jit),
-        ("parrot jit", ExecutionMode::Jit),
-        ("parrot interpreter", ExecutionMode::ParrotInterpreted),
-    ] {
+    for name in ["interpreter", "jit", "parrot jit", "parrot interpreter"] {
         match name {
-            "jit" => executable.jit_compile().unwrap(),
-            "parrot jit" => executable.parrot_compile().unwrap(),
-            "parrot interpreter" => {}
+            "interpreter" | "parrot interpreter" => {}
+            "jit" => {
+                executable.jit_compile().unwrap();
+                no_call_executable.jit_compile().unwrap();
+            }
+            "parrot jit" => {
+                executable.parrot_compile().unwrap();
+                no_call_executable.parrot_compile().unwrap();
+            }
             _ => unreachable!(),
         }
-        let mut context_object = TestContextObject::new(10);
-        create_vm!(
-            vm,
-            &executable,
-            &mut context_object,
-            stack,
-            heap,
-            vec![MemoryRegion::new_empty(ebpf::MM_INPUT_START)]
-        );
-        let mut mode = mode;
-        let mut call_frames = vec![CallFrame::default(); 1];
-        let (_, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
-        let expected = ProgramResult::Err(EbpfError::CallDepthExceeded);
-        assert_eq!(format!("{result:?}"), format!("{expected:?}"), "{name}");
-        assert_eq!(vm.registers[11], 0, "{name}");
+        let execution_mode = || match name {
+            "interpreter" => ExecutionMode::Interpreted,
+            "jit" | "parrot jit" => ExecutionMode::Jit,
+            "parrot interpreter" => ExecutionMode::ParrotInterpreted,
+            _ => unreachable!(),
+        };
+        for call_frames_len in [0, 1] {
+            let mut context_object = TestContextObject::new(10);
+            create_vm!(
+                vm,
+                &executable,
+                &mut context_object,
+                stack,
+                heap,
+                vec![MemoryRegion::new_empty(ebpf::MM_INPUT_START)]
+            );
+            let mut mode = execution_mode();
+            let mut call_frames = vec![CallFrame::default(); call_frames_len];
+            let (count, result) = vm.execute_program(&executable, &mut mode, &mut call_frames);
+            let expected = ProgramResult::Err(EbpfError::CallDepthExceeded);
+            assert_eq!(
+                format!("{result:?}"),
+                format!("{expected:?}"),
+                "{name} (call_frames_len={call_frames_len})"
+            );
+            assert_eq!(count, 1, "{name} (call_frames_len={call_frames_len})");
+            assert_eq!(
+                vm.registers[11], 0,
+                "{name} (call_frames_len={call_frames_len})"
+            );
+
+            let mut context_object = TestContextObject::new(10);
+            create_vm!(
+                vm,
+                &no_call_executable,
+                &mut context_object,
+                stack,
+                heap,
+                vec![MemoryRegion::new_empty(ebpf::MM_INPUT_START)]
+            );
+            let mut mode = execution_mode();
+            let mut call_frames = vec![CallFrame::default(); call_frames_len];
+            let (count, result) =
+                vm.execute_program(&no_call_executable, &mut mode, &mut call_frames);
+            let expected = ProgramResult::Ok(7);
+            assert_eq!(
+                format!("{result:?}"),
+                format!("{expected:?}"),
+                "{name} no-call (call_frames_len={call_frames_len})"
+            );
+            assert_eq!(
+                count, 2,
+                "{name} no-call (call_frames_len={call_frames_len})"
+            );
+        }
     }
 }
 

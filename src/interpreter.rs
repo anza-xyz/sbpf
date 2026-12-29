@@ -157,6 +157,12 @@ impl<'a, 'b, 'c, C: ContextObject> Interpreter<'a, 'b, 'c, C> {
     }
 
     fn push_frame(&mut self, config: &Config) -> bool {
+        let next_call_depth = self.vm.call_depth.saturating_add(1);
+        if next_call_depth as usize >= config.max_call_depth {
+            self.vm.call_depth = next_call_depth;
+            throw_error!(self, EbpfError::CallDepthExceeded);
+        }
+
         let frame = &mut self.call_frames[self.vm.call_depth as usize];
         frame.caller_saved_registers.copy_from_slice(
             &self.reg[ebpf::FIRST_SCRATCH_REG..ebpf::FIRST_SCRATCH_REG + ebpf::SCRATCH_REGS],
@@ -164,10 +170,7 @@ impl<'a, 'b, 'c, C: ContextObject> Interpreter<'a, 'b, 'c, C> {
         frame.frame_pointer = self.reg[ebpf::FRAME_PTR_REG];
         frame.target_pc = self.reg[11] + 1;
 
-        self.vm.call_depth += 1;
-        if self.vm.call_depth as usize == config.max_call_depth {
-            throw_error!(self, EbpfError::CallDepthExceeded);
-        }
+        self.vm.call_depth = next_call_depth;
 
         if !self.executable.get_sbpf_version().manual_stack_frame_bump() {
             // With fixed frames we start the new frame at the next fixed offset
