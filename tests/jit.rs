@@ -175,3 +175,89 @@ fn test_code_length_estimate() {
         }
     }
 }
+
+#[test]
+fn test_instruction_meter_checkpoint_distance_boundaries() {
+    use solana_sbpf::{
+        create_vm,
+        error::ProgramResult,
+        memory_region::MemoryRegion,
+        vm::{CallFrame, ExecutionMode},
+    };
+
+    // 2x `ja +0` (advances last_instruction_meter_validation_pc to 1),
+    // `mov64 r0, 0`, 64x `add64 r0, 1`, `exit` (68 instructions total).
+    let mut prog = Vec::with_capacity(68 * ebpf::INSN_SIZE);
+    let push_insn = |buf: &mut Vec<u8>, opc: u8, regs: u8, off: i16, imm: i32| {
+        let mut insn = [0u8; ebpf::INSN_SIZE];
+        insn[0] = opc;
+        insn[1] = regs;
+        LittleEndian::write_i16(&mut insn[2..4], off);
+        LittleEndian::write_i32(&mut insn[4..8], imm);
+        buf.extend_from_slice(&insn);
+    };
+    push_insn(&mut prog, ebpf::JA, 0, 0, 0);
+    push_insn(&mut prog, ebpf::JA, 0, 0, 0);
+    push_insn(&mut prog, ebpf::MOV64_IMM, 0, 0, 0);
+    for _ in 0..64 {
+        push_insn(&mut prog, ebpf::ADD64_IMM, 0, 0, 1);
+    }
+    push_insn(&mut prog, ebpf::EXIT, 0, 0, 0);
+
+    let compile_and_run = |distance: usize| -> usize {
+        let config = Config {
+            instruction_meter_checkpoint_distance: distance,
+            noop_instruction_rate: 0,
+            enabled_sbpf_versions: SBPFVersion::V3..=SBPFVersion::V3,
+            ..Config::default()
+        };
+        let executable = create_mockup_executable(config, &prog);
+        executable.jit_compile().unwrap();
+        let machine_code_len = executable
+            .get_compiled_program()
+            .as_ref()
+            .unwrap()
+            .machine_code_length();
+
+        let mut context_object = TestContextObject::new(1000);
+        create_vm!(
+            vm,
+            &executable,
+            &mut context_object,
+            stack,
+            heap,
+            vec![MemoryRegion::new_empty(ebpf::MM_INPUT_START)]
+        );
+        let mut mode = ExecutionMode::Jit;
+        let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
+        let (instruction_count, result) =
+            vm.execute_program(&executable, &mut mode, &mut call_frames);
+        assert_eq!(instruction_count, 68, "distance={distance}");
+        assert!(
+            matches!(result, ProgramResult::Ok(64)),
+            "unexpected result {:?} for distance={}",
+            result,
+            distance
+        );
+        machine_code_len
+    };
+
+    let ref_len = compile_and_run(1000);
+    let max_len = compile_and_run(usize::MAX);
+    // Before the fix, Release wraps `1usize + usize::MAX` to `0 <= pc`,
+    // emitting a spurious meter checkpoint before every subsequent instruction.
+    assert!(
+        max_len <= ref_len + MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT,
+        "usize::MAX checkpoint distance bloated code size: max_len={}, ref_len={}",
+        max_len,
+        ref_len
+    );
+
+    let zero_len = compile_and_run(0);
+    assert!(
+        zero_len > ref_len,
+        "distance=0 should emit per-instruction checkpoints: zero_len={}, ref_len={}",
+        zero_len,
+        ref_len
+    );
+}
