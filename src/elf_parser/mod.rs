@@ -649,34 +649,26 @@ impl fmt::Debug for Elf64<'_> {
             writeln!(f, "{program_header:#X?}")?;
         }
         for section_header in self.section_header_table.iter() {
-            let section_name = Self::get_string_in_section(
-                self.elf_bytes,
-                self.section_names_section_header.unwrap(),
-                section_header.sh_name,
-                SECTION_NAME_LENGTH_MAXIMUM,
-            )
-            .and_then(|name| core::str::from_utf8(name).map_err(|_| ElfParserError::InvalidString))
-            .unwrap();
-            writeln!(f, "{section_name}")?;
+            match self.section_name(section_header.sh_name) {
+                Ok(name) => writeln!(f, "{}", String::from_utf8_lossy(name))?,
+                Err(err) => writeln!(f, "<invalid section name: {err}>")?,
+            }
             writeln!(f, "{section_header:#X?}")?;
         }
         if let Some(section_header) = self.symbol_section_header {
-            let symbol_table = self.get_symbol_table_of_section(section_header).unwrap();
-            writeln!(f, "{symbol_table:#X?}")?;
-            for symbol in symbol_table.iter() {
-                if symbol.st_name != 0 {
-                    let symbol_name = Self::get_string_in_section(
-                        self.elf_bytes,
-                        self.symbol_names_section_header.unwrap(),
-                        symbol.st_name,
-                        SYMBOL_NAME_LENGTH_MAXIMUM,
-                    )
-                    .and_then(|name| {
-                        core::str::from_utf8(name).map_err(|_| ElfParserError::InvalidString)
-                    })
-                    .unwrap();
-                    writeln!(f, "{symbol_name}")?;
+            match self.get_symbol_table_of_section(section_header) {
+                Ok(symbol_table) => {
+                    writeln!(f, "{symbol_table:#X?}")?;
+                    for symbol in symbol_table.iter() {
+                        if symbol.st_name != 0 {
+                            match self.symbol_name(symbol.st_name) {
+                                Ok(name) => writeln!(f, "{}", String::from_utf8_lossy(name))?,
+                                Err(err) => writeln!(f, "<invalid symbol name: {err}>")?,
+                            }
+                        }
+                    }
                 }
+                Err(err) => writeln!(f, "<invalid symbol table: {err}>")?,
             }
         }
         Ok(())
