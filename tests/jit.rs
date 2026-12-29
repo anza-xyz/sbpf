@@ -37,6 +37,71 @@ fn create_mockup_executable(config: Config, program: &[u8]) -> Executable<TestCo
 }
 
 #[test]
+fn test_noop_instruction_rate_large_values() {
+    use solana_sbpf::{
+        create_vm,
+        error::ProgramResult,
+        memory_region::MemoryRegion,
+        vm::{CallFrame, ExecutionMode},
+    };
+
+    // mov64 r0, 42; exit
+    let prog: [u8; 16] = [
+        ebpf::MOV64_IMM,
+        0x00,
+        0x00,
+        0x00,
+        42,
+        0x00,
+        0x00,
+        0x00,
+        ebpf::EXIT,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+    ];
+
+    for (sbpf_version, noop_instruction_rate) in [
+        (SBPFVersion::V1, 0x8000_0000_u32),
+        (SBPFVersion::V3, 0x8000_0001_u32),
+        (SBPFVersion::V3, u32::MAX),
+    ] {
+        let config = Config {
+            noop_instruction_rate,
+            enabled_sbpf_versions: sbpf_version..=sbpf_version,
+            ..Config::default()
+        };
+        let executable = create_mockup_executable(config, &prog);
+        executable.jit_compile().unwrap();
+
+        let mut context_object = TestContextObject::new(100);
+        create_vm!(
+            vm,
+            &executable,
+            &mut context_object,
+            stack,
+            heap,
+            vec![MemoryRegion::new_empty(ebpf::MM_INPUT_START)]
+        );
+        let mut mode = ExecutionMode::Jit;
+        let mut call_frames = vec![CallFrame::default(); Config::default().max_call_depth];
+        let (instruction_count, result) =
+            vm.execute_program(&executable, &mut mode, &mut call_frames);
+        assert_eq!(instruction_count, 2);
+        assert!(
+            matches!(result, ProgramResult::Ok(42)),
+            "unexpected result {:?} for noop_instruction_rate={:#x}",
+            result,
+            noop_instruction_rate
+        );
+    }
+}
+
+#[test]
 fn test_code_length_estimate() {
     const INSTRUCTION_COUNT: usize = 256;
     let mut prog = vec![0; ebpf::INSN_SIZE * INSTRUCTION_COUNT];
