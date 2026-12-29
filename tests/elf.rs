@@ -6,8 +6,11 @@ use solana_sbpf::{
     assert_error, ebpf,
     elf::{load_and_verify, ElfError, Executable, VerifiedElf},
     elf_parser::{
-        consts::{ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_NONE, EM_BPF, ET_REL},
-        types::{Elf64Ehdr, Elf64Phdr, Elf64Shdr},
+        consts::{
+            ELFCLASS32, ELFCLASS64, ELFDATA2LSB, ELFDATA2MSB, ELFOSABI_NONE, EM_BPF, ET_REL,
+            SHT_PROGBITS,
+        },
+        types::{Elf64Ehdr, Elf64Phdr, Elf64Shdr, Elf64Sym},
         Elf64, ElfParserError, DEBUG_SYMBOL_NAME_LENGTH_MAXIMUM, SECTION_NAME_LENGTH_MAXIMUM,
     },
     error::EbpfError,
@@ -900,5 +903,158 @@ fn test_load_and_verify() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn test_elf64_debug_long_symbol_fixtures() {
+    for (path, expected_long_prefix, expect_too_long_placeholder) in [
+        (
+            "tests/elfs/long_symbol_name.so",
+            "_ZN16long_symbol_name84a_function_whose_",
+            true,
+        ),
+        (
+            "tests/elfs/long_symbol_name_sbpfv0.so",
+            "_ZN16long_symbol_name84a_function_whose_",
+            true,
+        ),
+        (
+            "tests/elfs/long_dynamic_symbol_name_sbpfv0.so",
+            "a_syscall_whose_name_is_longer_than_the_",
+            false,
+        ),
+    ] {
+        let elf_bytes = std::fs::read(path).unwrap();
+        let elf = Elf64::parse(&elf_bytes).unwrap();
+        let rendered = format!("{elf:?}");
+        assert!(rendered.contains(expected_long_prefix));
+        if expect_too_long_placeholder {
+            assert!(rendered.contains("<invalid symbol name:"));
+        }
+    }
+
+    for entry in std::fs::read_dir("tests/elfs").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|extension| extension != "so") {
+            continue;
+        }
+        let elf_bytes = std::fs::read(&path).unwrap();
+        if let Ok(elf) = Elf64::parse(&elf_bytes) {
+            let rendered = format!("{elf:?}");
+            assert!(!rendered.is_empty());
+        }
+    }
+}
+
+#[test]
+fn test_elf64_debug_malformed_sections_and_symbols() {
+    let base = std::fs::read("tests/elfs/relative_call_sbpfv0.so").unwrap();
+
+    let (
+        comment_name_off,
+        strtab_name_off,
+        symtab_shdr_off,
+        strtab_shdr_off,
+        strtab_file_off,
+        strtab_size,
+        first_sym_off,
+        first_st_name,
+    ) = {
+        let elf = Elf64::parse(&base).unwrap();
+        let find_section = |target: &[u8]| {
+            elf.section_header_table()
+                .iter()
+                .position(|shdr| elf.section_name(shdr.sh_name).ok() == Some(target))
+                .unwrap()
+        };
+        let shdr_off = |index: usize| {
+            elf.file_header().e_shoff as usize + index * std::mem::size_of::<Elf64Shdr>()
+        };
+        let shstrtab = &elf.section_header_table()[elf.file_header().e_shstrndx as usize];
+        let comment_idx = find_section(b".comment");
+        let strtab_idx = find_section(b".strtab");
+        let symtab_idx = find_section(b".symtab");
+        let strtab = &elf.section_header_table()[strtab_idx];
+        let symtab_shdr = &elf.section_header_table()[symtab_idx];
+        let symtab = elf.get_symbol_table_of_section(symtab_shdr).unwrap();
+        let (sym_idx, sym) = symtab
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.st_name != 0)
+            .unwrap();
+        (
+            shstrtab.sh_offset as usize
+                + elf.section_header_table()[comment_idx].sh_name as usize
+                + 1,
+            shstrtab.sh_offset as usize + strtab.sh_name as usize + 1,
+            shdr_off(symtab_idx),
+            shdr_off(strtab_idx),
+            strtab.sh_offset as usize,
+            strtab.sh_size as u32,
+            symtab_shdr.sh_offset as usize + sym_idx * std::mem::size_of::<Elf64Sym>(),
+            sym.st_name as usize,
+        )
+    };
+
+    // Non-UTF-8 section name
+    {
+        let mut bytes = base.clone();
+        bytes[comment_name_off] = 0xff;
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(format!("{elf:?}").contains('\u{FFFD}'));
+    }
+
+    // Invalid `.symtab` sh_type
+    {
+        let mut bytes = base.clone();
+        let off = symtab_shdr_off + std::mem::offset_of!(Elf64Shdr, sh_type);
+        LittleEndian::write_u32(&mut bytes[off..off + 4], SHT_PROGBITS);
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(format!("{elf:?}").contains("<invalid symbol table: invalid section header>"));
+    }
+
+    // Invalid `.symtab` sh_size
+    {
+        let mut bytes = base.clone();
+        let off = symtab_shdr_off + std::mem::offset_of!(Elf64Shdr, sh_size);
+        let orig_size = LittleEndian::read_u64(&bytes[off..off + 8]);
+        LittleEndian::write_u64(&mut bytes[off..off + 8], orig_size - 1);
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(format!("{elf:?}").contains("<invalid symbol table: invalid size>"));
+    }
+
+    // `.symtab` without `.strtab`
+    {
+        let mut bytes = base.clone();
+        bytes[strtab_name_off] = b'x';
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(format!("{elf:?}").contains("<invalid symbol name: no string table>"));
+    }
+
+    // Invalid `.strtab` sh_type
+    {
+        let mut bytes = base.clone();
+        let off = strtab_shdr_off + std::mem::offset_of!(Elf64Shdr, sh_type);
+        LittleEndian::write_u32(&mut bytes[off..off + 4], SHT_PROGBITS);
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(format!("{elf:?}").contains("<invalid symbol name: invalid section header>"));
+    }
+
+    // Non-UTF-8 symbol name in `.strtab`
+    {
+        let mut bytes = base.clone();
+        bytes[strtab_file_off + first_st_name] = 0xff;
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(format!("{elf:?}").contains('\u{FFFD}'));
+    }
+
+    // Out-of-bounds `st_name` in `.symtab`
+    {
+        let mut bytes = base;
+        let off = first_sym_off + std::mem::offset_of!(Elf64Sym, st_name);
+        LittleEndian::write_u32(&mut bytes[off..off + 4], strtab_size + 1);
+        let elf = Elf64::parse(&bytes).unwrap();
+        assert!(format!("{elf:?}").contains("<invalid symbol name: value out of bounds>"));
     }
 }
