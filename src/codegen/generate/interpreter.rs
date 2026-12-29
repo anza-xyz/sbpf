@@ -148,17 +148,25 @@ impl Generator for InterpreterGenerator {
     }
 }
 
-static INTERPRETERS: [LazyLock<Interpreter>; 5] = [
+static INTERPRETERS: [LazyLock<Interpreter>; 6] = [
     LazyLock::new(|| generate_interpreter(SBPFVersion::V0)),
     LazyLock::new(|| generate_interpreter(SBPFVersion::V1)),
     LazyLock::new(|| generate_interpreter(SBPFVersion::V2)),
     LazyLock::new(|| generate_interpreter(SBPFVersion::V3)),
     LazyLock::new(|| generate_interpreter(SBPFVersion::V4)),
+    LazyLock::new(|| generate_interpreter(SBPFVersion::Reserved)),
 ];
 
 /// The interpreter for the SBPF `version`.
 pub(in crate::codegen) fn interpreter(version: SBPFVersion) -> &'static Interpreter {
-    &INTERPRETERS[version as usize]
+    match version {
+        SBPFVersion::V0 => &INTERPRETERS[0],
+        SBPFVersion::V1 => &INTERPRETERS[1],
+        SBPFVersion::V2 => &INTERPRETERS[2],
+        SBPFVersion::V3 => &INTERPRETERS[3],
+        SBPFVersion::V4 => &INTERPRETERS[4],
+        SBPFVersion::Reserved => &INTERPRETERS[5],
+    }
 }
 
 fn generate_interpreter(version: SBPFVersion) -> Interpreter {
