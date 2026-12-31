@@ -306,6 +306,40 @@ fn test_from_text_bytes_entrypoint() {
 }
 
 #[test]
+fn test_from_text_bytes_syscall_key_collision() {
+    // The loader registers a `log` syscall. An internal function under the
+    // same key would make a pre-v3 `CALL_IMM` dispatch as both a syscall
+    // and an internal call in the interpreter, so construction rejects it.
+    // With static syscalls the source register distinguishes the two, and
+    // the same registry is accepted.
+    let program = [
+        [0xb7, 0x00, 0, 0, 1, 0, 0, 0], // mov64 r0, 1
+        [0x95, 0, 0, 0, 0, 0, 0, 0],    // exit
+    ]
+    .concat();
+    let key = ebpf::hash_symbol_name(b"log");
+
+    for &sbpf_version in SBPFVersion::ALL {
+        let mut function_registry = FunctionRegistry::default();
+        function_registry
+            .register_function(key, *b"internal", 1)
+            .unwrap();
+        let result =
+            ElfExecutable::new_from_text_bytes(&program, loader(), sbpf_version, function_registry)
+                .map(|executable| executable.get_entrypoint_instruction_offset());
+        if sbpf_version.static_syscalls() {
+            assert_eq!(result, Ok(0), "{sbpf_version:?}");
+        } else {
+            assert_eq!(
+                result,
+                Err(ElfError::SymbolHashCollision(key)),
+                "{sbpf_version:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn test_text_section_at_region_boundary() {
     let mut elf_bytes =
         std::fs::read("tests/elfs/relative_call_sbpfv0.so").expect("failed to read elf file");

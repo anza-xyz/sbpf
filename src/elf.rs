@@ -539,6 +539,20 @@ impl<C: ContextObject> Executable<C> {
         sbpf_version: SBPFVersion,
         mut function_registry: FunctionRegistry<usize>,
     ) -> Result<Self, ElfError> {
+        // Before static syscalls, a `CALL_IMM` immediate is a single key
+        // space shared by syscalls and internal functions: the interpreter
+        // and the old JIT dispatch a key found in both registries as a
+        // syscall and then as an internal call, while parrot dispatches it
+        // as a syscall only. The ELF loaders reject such collisions when
+        // they register internal functions; a caller-supplied registry
+        // needs the same check here.
+        if !sbpf_version.static_syscalls() {
+            for key in function_registry.keys() {
+                if loader.get_function_registry().lookup_by_key(key).is_some() {
+                    return Err(ElfError::SymbolHashCollision(key));
+                }
+            }
+        }
         let entry_pc = if let Some((_name, pc)) = function_registry.lookup_by_name(b"entrypoint") {
             pc
         } else {
