@@ -44,7 +44,7 @@ pub const MAX_EMPTY_PROGRAM_MACHINE_CODE_LENGTH: usize = 1024 * 6;
 /// The maximum machine code length in bytes of a single guest instruction
 pub const MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION: usize = 110;
 /// The maximum machine code length in bytes of an instruction meter checkpoint
-pub const MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT: usize = 24;
+pub const MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT: usize = 13;
 /// The maximum machine code length of the randomized padding
 pub const MAX_START_PADDING_LENGTH: usize = 256;
 
@@ -289,8 +289,8 @@ pub struct JitCompiler<'a, C: ContextObject> {
     program: &'a [u8],
     program_vm_addr: u64,
     config: &'a Config,
-    pc: usize,
-    last_instruction_meter_validation_pc: usize,
+    pc: u32,
+    last_instruction_meter_validation_pc: u32,
     next_noop_insertion: u32,
     noop_range: Uniform<u32>,
     runtime_environment_key: i32,
@@ -366,15 +366,15 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
         self.emit_subroutines();
 
-        while self.pc * ebpf::INSN_SIZE < self.program.len() {
+        while self.pc as usize * ebpf::INSN_SIZE < self.program.len() {
             if self.offset_in_text_section + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
-                return Err(EbpfError::ExhaustedTextSegment(self.pc));
+                return Err(EbpfError::ExhaustedTextSegment(self.pc as usize));
             }
-            let mut insn = ebpf::get_insn_unchecked(self.program, self.pc);
-            self.result.pc_section_mut()[self.pc] = self.offset_in_text_section as u32;
+            let mut insn = ebpf::get_insn_unchecked(self.program, self.pc as usize);
+            self.result.pc_section_mut()[self.pc as usize] = self.offset_in_text_section as u32;
 
             // Regular instruction meter checkpoints to prevent long linear runs from exceeding their budget
-            if self.last_instruction_meter_validation_pc + self.config.instruction_meter_checkpoint_distance <= self.pc {
+            if self.last_instruction_meter_validation_pc as usize + self.config.instruction_meter_checkpoint_distance <= self.pc as usize {
                 self.emit_validate_instruction_count(Some(self.pc));
             }
 
@@ -391,10 +391,10 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
             match insn.opc {
                 ebpf::LD_DW_IMM if !self.executable.get_sbpf_version().disable_lddw() => {
-                    self.emit_validate_and_profile_instruction_count(self.pc + 2);
+                    self.emit_validate_and_profile_instruction_count(self.pc as usize + 2);
                     self.pc += 1;
                     let unsupported_offset = unsafe { self.anchors[ANCHOR_CALL_UNSUPPORTED_INSTRUCTION].offset_from(self.result.text_section().as_ptr()) as u32 };
-                    self.result.pc_section_mut()[self.pc] = unsupported_offset;
+                    self.result.pc_section_mut()[self.pc as usize] = unsupported_offset;
                     ebpf::augment_lddw_unchecked(self.program, &mut insn);
                     if self.should_sanitize_constant(insn.imm) {
                         self.emit_sanitized_load_immediate(dst, insn.imm);
@@ -813,9 +813,9 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
         // Bumper in case there was no final exit
         if self.offset_in_text_section + MAX_MACHINE_CODE_LENGTH_PER_INSTRUCTION * 2 >= self.result.text_section().len() {
-            return Err(EbpfError::ExhaustedTextSegment(self.pc));
+            return Err(EbpfError::ExhaustedTextSegment(self.pc as usize));
         }
-        self.emit_validate_and_profile_instruction_count(self.pc + 1);
+        self.emit_validate_and_profile_instruction_count(self.pc as usize + 1);
         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64)); // Save pc
         self.emit_set_exception_kind(EbpfError::ExecutionOverrun);
         self.emit_ins(X86Instruction::jump_immediate(self.relative_to_anchor(ANCHOR_THROW_EXCEPTION, 5)));
@@ -941,14 +941,15 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
     }
 
     /// Emits a instruction meter check (without any updates thereof)
-    pub fn emit_validate_instruction_count(&mut self, pc: Option<usize>) {
+    pub fn emit_validate_instruction_count(&mut self, pc: Option<u32>) {
         // Update `MACHINE_CODE_PER_INSTRUCTION_METER_CHECKPOINT` if you change the code generation here
+        // If instruction_meter >= pc, throw ExceededMaxInstructions
         if let Some(pc) = pc {
             self.last_instruction_meter_validation_pc = pc;
-            self.emit_sanitized_load_immediate(REGISTER_SCRATCH, pc as i64);
+            self.emit_ins(X86Instruction::cmp_immediate(OperandSize::S64, REGISTER_INSTRUCTION_METER, pc as i64, None));
+        } else {
+            self.emit_ins(X86Instruction::cmp(OperandSize::S64, REGISTER_SCRATCH, REGISTER_INSTRUCTION_METER, None));
         }
-        // If instruction_meter >= pc, throw ExceededMaxInstructions
-        self.emit_ins(X86Instruction::cmp(OperandSize::S64, REGISTER_SCRATCH, REGISTER_INSTRUCTION_METER, None));
         self.emit_ins(X86Instruction::conditional_jump_immediate(0x86, self.relative_to_anchor(ANCHOR_THROW_EXCEEDED_MAX_INSTRUCTIONS, 6)));
     }
 
@@ -1139,9 +1140,9 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
     /// Calls an internal function within the same program
     pub fn emit_internal_call(&mut self, dst: Value) {
+        self.emit_validate_instruction_count(Some(self.pc));
         // Store PC in case the bounds check fails
         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64));
-        self.last_instruction_meter_validation_pc = self.pc;
         self.emit_ins(X86Instruction::call_immediate(self.relative_to_anchor(ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE, 5)));
 
         match dst {
@@ -1181,6 +1182,7 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
     /// Calls an external function from the syscall registry
     pub fn emit_external_call(&mut self, function: BuiltinFunction<C>) {
+        self.emit_validate_instruction_count(Some(self.pc));
         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, function as usize as i64));
         self.emit_ins(X86Instruction::push(REGISTER_SCRATCH, None));
         self.emit_ins(X86Instruction::load_immediate(REGISTER_SCRATCH, self.pc as i64)); // Save pc
@@ -1510,7 +1512,6 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
         // Routine for external functions
         self.set_anchor(ANCHOR_EXTERNAL_FUNCTION_CALL);
-        self.emit_validate_instruction_count(None);
         self.emit_instruction_meter_to_vm(Value::Register(REGISTER_SCRATCH));
         self.emit_rust_call(Value::RegisterIndirect(RSP, 0x50, false), &[
             Argument { index: 5, value: Value::Register(ARGUMENT_REGISTERS[5]) },
@@ -1530,7 +1531,6 @@ impl<'a, C: ContextObject> JitCompiler<'a, C> {
 
         // Routine for prologue of emit_internal_call()
         self.set_anchor(ANCHOR_INTERNAL_FUNCTION_CALL_PROLOGUE);
-        self.emit_validate_instruction_count(None);
         let reserved_space = 8 * SCRATCH_REGS as i32;
         self.emit_ins(X86Instruction::alu_immediate(OperandSize::S64, 0x81, 5, RSP, reserved_space as i64, None)); // alloca
         // We want to save all scratch registers into our caller's stack, which currently contains
