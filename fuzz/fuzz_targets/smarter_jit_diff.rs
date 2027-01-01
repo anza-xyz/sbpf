@@ -4,17 +4,16 @@ use libfuzzer_sys::fuzz_target;
 
 use semantic_aware::*;
 use solana_sbpf::{
-    create_vm, ebpf,
+    create_vm,
     elf::Executable,
     insn_builder::IntoBytes,
-    memory_region::MemoryRegion,
     program::FunctionRegistry,
     test_utils::TestContextObject,
     verifier::{RequisiteVerifier, Verifier},
     vm::{CallFrame, ExecutionMode},
 };
 
-use crate::common::{ConfigTemplate, loader_with_syscalls};
+use crate::common::{ConfigTemplate, InputRegion, loader_with_syscalls, map_input_regions};
 
 mod common;
 mod semantic_aware;
@@ -23,7 +22,7 @@ mod semantic_aware;
 struct FuzzData {
     template: ConfigTemplate,
     prog: FuzzProgram,
-    mem: Vec<u8>,
+    inputs: Vec<InputRegion>,
 }
 
 fuzz_target!(|data: FuzzData| {
@@ -46,16 +45,16 @@ fuzz_target!(|data: FuzzData| {
         function_registry,
     )
     .unwrap();
-    let mut interp_mem = data.mem.clone();
+    let mut interp_inputs = data.inputs.clone();
     let mut interp_context_object = TestContextObject::new(1 << 16);
-    let interp_mem_region = MemoryRegion::new(&raw mut interp_mem[..], ebpf::MM_INPUT_START);
+    let interp_regions = map_input_regions(&mut interp_inputs, sbpf_version);
     create_vm!(
         interp_vm,
         &executable,
         &mut interp_context_object,
         interp_stack,
         interp_heap,
-        vec![interp_mem_region]
+        interp_regions
     );
     let mut interp_call_frames = vec![CallFrame::default(); executable.get_config().max_call_depth];
     #[allow(unused)]
@@ -82,16 +81,16 @@ fuzz_target!(|data: FuzzData| {
         ),
     ] {
         if compile(&executable).is_ok() {
-            let mut jit_mem = data.mem.clone();
+            let mut jit_inputs = data.inputs.clone();
             let mut jit_context_object = TestContextObject::new(1 << 16);
-            let jit_mem_region = MemoryRegion::new(&raw mut jit_mem[..], ebpf::MM_INPUT_START);
+            let jit_regions = map_input_regions(&mut jit_inputs, sbpf_version);
             create_vm!(
                 jit_vm,
                 &executable,
                 &mut jit_context_object,
                 jit_stack,
                 jit_heap,
-                vec![jit_mem_region]
+                jit_regions
             );
             let (_jit_ins_count, jit_res) = jit_vm.execute_program(&executable, &mut mode, &mut []);
             let jit_final_pc = jit_vm.registers[11];
@@ -106,10 +105,10 @@ fuzz_target!(|data: FuzzData| {
                         interp_context_object.remaining, jit_context_object.remaining
                     );
                 }
-                if interp_mem != jit_mem {
+                if interp_inputs != jit_inputs {
                     panic!(
                         "[{name}] Expected different memory. From interpreter: {:?}\nFrom JIT: {:?}",
-                        interp_mem, jit_mem
+                        interp_inputs, jit_inputs
                     );
                 }
 
