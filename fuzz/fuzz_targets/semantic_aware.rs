@@ -7,6 +7,8 @@ use solana_sbpf::insn_builder::{
     Arch, BpfCode, Cond, Endian, Instruction, MemSize, Move, Pqr, PqrOp, Source,
 };
 
+use crate::common::syscall_key;
+
 #[derive(arbitrary::Arbitrary, Debug, Eq, PartialEq, Copy, Clone)]
 pub struct Register(u8);
 
@@ -417,7 +419,7 @@ pub fn make_program(
             }
             FuzzedInstruction::Syscall(imm) => {
                 // External syscall (src=0 for V3+ static_syscalls)
-                code.call().set_src(0).set_imm(*imm as i64).push();
+                code.call().set_src(0).set_imm(syscall_key(*imm)).push();
             }
             FuzzedInstruction::Pqr(pqr_op, a, d, s) => {
                 complete_pqr_insn(code.pqr(s.into(), *a, *pqr_op), d, s)

@@ -1,8 +1,72 @@
+#![allow(dead_code)]
+
 use std::mem::size_of;
 
 use arbitrary::{Arbitrary, Unstructured};
 
-use solana_sbpf::{program::SBPFVersion, vm::Config};
+use solana_sbpf::{
+    ebpf,
+    memory_region::MemoryRegion,
+    program::{BuiltinFunctionDefinition, BuiltinProgram, SBPFVersion},
+    test_syscalls::{SyscallGatherBytes, SyscallMemFrob},
+    test_utils::TestContextObject,
+    vm::Config,
+};
+
+const SYSCALLS: [&str; 2] = ["bpf_gather_bytes", "bpf_mem_frob"];
+
+pub fn loader_with_syscalls(config: Config) -> BuiltinProgram<TestContextObject> {
+    let mut loader = BuiltinProgram::new_loader(config);
+    SyscallGatherBytes::register(&mut loader, SYSCALLS[0]).unwrap();
+    SyscallMemFrob::register(&mut loader, SYSCALLS[1]).unwrap();
+    loader
+}
+
+/// Maps `imm` to a registered syscall key most of the time, and leaves it unresolved otherwise
+pub fn syscall_key(imm: i32) -> i64 {
+    SYSCALLS
+        .get(imm as u8 as usize % (SYSCALLS.len() + 1))
+        .map_or(imm as i64, |name| {
+            ebpf::hash_symbol_name(name.as_bytes()) as i64
+        })
+}
+
+#[derive(Arbitrary, Clone, Debug, PartialEq)]
+pub struct InputRegion {
+    gap: u16,
+    writable: bool,
+    data: Vec<u8>,
+}
+
+/// Maps the inputs one after another from `MM_INPUT_START`, each in its own slot when the version
+/// requires aligned regions there, and otherwise `gap` bytes after the previous one
+pub fn map_input_regions(
+    inputs: &mut [InputRegion],
+    sbpf_version: SBPFVersion,
+) -> Vec<MemoryRegion> {
+    let aligned = sbpf_version.aligned_memory_regions() as u64 > ebpf::MM_INPUT_START >> 32;
+    let mut vm_addr = ebpf::MM_INPUT_START;
+    inputs
+        .iter_mut()
+        .filter(|input| !input.data.is_empty())
+        .enumerate()
+        .map(|(index, input)| {
+            if index > 0 {
+                vm_addr = if aligned {
+                    ((vm_addr >> 32) + 1) << 32
+                } else {
+                    vm_addr + u64::from(input.gap)
+                };
+            }
+            let mut region = MemoryRegion::new(&raw mut input.data[..], vm_addr);
+            if !input.writable {
+                region.make_immutable();
+            }
+            vm_addr += input.data.len() as u64;
+            region
+        })
+        .collect()
+}
 
 #[derive(Debug)]
 pub struct ConfigTemplate {
