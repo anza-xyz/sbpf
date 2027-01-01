@@ -2,6 +2,8 @@
 
 use solana_sbpf::insn_builder::{Arch, BpfCode, Cond, Endian, Instruction, MemSize, PqrOp, Source};
 
+use crate::common::syscall_key;
+
 #[derive(arbitrary::Arbitrary, Debug, Eq, PartialEq)]
 pub enum FuzzedOp {
     Add(Arch, Source),
@@ -37,6 +39,7 @@ pub enum FuzzedOp {
     Hor64Imm,
     // V3+ instructions
     JumpC32(Cond, Source),
+    Syscall,
 }
 
 impl FuzzedOp {
@@ -296,6 +299,13 @@ pub fn make_program(
                 .set_src(inst.src)
                 .set_off(inst.off)
                 .set_imm(inst.imm)
+                .push(),
+            FuzzedOp::Syscall => code
+                .call()
+                .set_dst(inst.dst)
+                .set_src(0)
+                .set_off(inst.off)
+                .set_imm(syscall_key(inst.imm as i32))
                 .push(),
         };
     }

@@ -8,13 +8,13 @@ use solana_sbpf::{
     elf::Executable,
     insn_builder::{Instruction, IntoBytes},
     memory_region::MemoryRegion,
-    program::{BuiltinProgram, FunctionRegistry},
+    program::FunctionRegistry,
     test_utils::TestContextObject,
     verifier::{RequisiteVerifier, Verifier},
     vm::{CallFrame, ExecutionMode},
 };
 
-use crate::common::ConfigTemplate;
+use crate::common::{ConfigTemplate, loader_with_syscalls};
 
 mod common;
 mod grammar_aware;
@@ -55,7 +55,7 @@ fuzz_target!(|data: FuzzData| {
     #[allow(unused_mut)]
     let mut executable = Executable::<TestContextObject>::from_text_bytes(
         prog.into_bytes(),
-        std::sync::Arc::new(BuiltinProgram::new_loader(config)),
+        std::sync::Arc::new(loader_with_syscalls(config)),
         sbpf_version,
         function_registry,
     )

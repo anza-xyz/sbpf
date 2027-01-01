@@ -1,8 +1,34 @@
+#![allow(dead_code)]
+
 use std::mem::size_of;
 
 use arbitrary::{Arbitrary, Unstructured};
 
-use solana_sbpf::{program::SBPFVersion, vm::Config};
+use solana_sbpf::{
+    ebpf,
+    program::{BuiltinFunctionDefinition, BuiltinProgram, SBPFVersion},
+    test_syscalls::{SyscallGatherBytes, SyscallMemFrob},
+    test_utils::TestContextObject,
+    vm::Config,
+};
+
+const SYSCALLS: [&str; 2] = ["bpf_gather_bytes", "bpf_mem_frob"];
+
+pub fn loader_with_syscalls(config: Config) -> BuiltinProgram<TestContextObject> {
+    let mut loader = BuiltinProgram::new_loader(config);
+    SyscallGatherBytes::register(&mut loader, SYSCALLS[0]).unwrap();
+    SyscallMemFrob::register(&mut loader, SYSCALLS[1]).unwrap();
+    loader
+}
+
+/// Maps `imm` to a registered syscall key most of the time, and leaves it unresolved otherwise
+pub fn syscall_key(imm: i32) -> i64 {
+    SYSCALLS
+        .get(imm as u8 as usize % (SYSCALLS.len() + 1))
+        .map_or(imm as i64, |name| {
+            ebpf::hash_symbol_name(name.as_bytes()) as i64
+        })
+}
 
 #[derive(Debug)]
 pub struct ConfigTemplate {
