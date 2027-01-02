@@ -4733,7 +4733,7 @@ fn test_entrypoint_in_lddw() {
 #[test]
 fn test_parrot_compile_cached() {
     use solana_sbpf::vm::{CallFrame, ExecutionMode};
-    for sbpf_version in [SBPFVersion::V0, SBPFVersion::V3] {
+    for &sbpf_version in SBPFVersion::ALL {
         let config = Config {
             enabled_sbpf_versions: sbpf_version..=sbpf_version,
             ..Config::default()

@@ -156,21 +156,26 @@ fn test_verifier_err_incomplete_lddw() {
 }
 
 #[test]
-#[should_panic(expected = "LDDWCannotBeLast")]
 fn test_verifier_err_lddw_cannot_be_last() {
-    for highest_sbpf_version in [SBPFVersion::V0, SBPFVersion::V4] {
+    for &sbpf_version in SBPFVersion::ALL {
+        if sbpf_version.disable_lddw() {
+            continue;
+        }
         let prog = &[0x18, 0x00, 0x00, 0x00, 0x88, 0x77, 0x66, 0x55];
         let executable = Executable::<TestContextObject>::from_text_bytes(
             prog,
             Arc::new(BuiltinProgram::new_loader(Config {
-                enabled_sbpf_versions: SBPFVersion::V0..=highest_sbpf_version,
+                enabled_sbpf_versions: sbpf_version..=sbpf_version,
                 ..Config::default()
             })),
-            highest_sbpf_version,
+            sbpf_version,
             FunctionRegistry::default(),
         )
         .unwrap();
-        executable.verify::<RequisiteVerifier>().unwrap();
+        assert_error!(
+            executable.verify::<RequisiteVerifier>(),
+            "VerifierError(LDDWCannotBeLast)"
+        );
     }
 }
 
@@ -280,21 +285,23 @@ fn test_verifier_call_into_lddw() {
 }
 
 #[test]
-#[should_panic(expected = "InvalidRegister(0)")]
 fn test_verifier_err_callx_cannot_use_r10() {
-    for highest_sbpf_version in [SBPFVersion::V0, SBPFVersion::V4] {
+    for &sbpf_version in SBPFVersion::ALL {
         let executable = assemble::<TestContextObject>(
             "
         callx r10
         exit
         ",
             Arc::new(BuiltinProgram::new_loader(Config {
-                enabled_sbpf_versions: SBPFVersion::V0..=highest_sbpf_version,
+                enabled_sbpf_versions: sbpf_version..=sbpf_version,
                 ..Config::default()
             })),
         )
         .unwrap();
-        executable.verify::<RequisiteVerifier>().unwrap();
+        assert_error!(
+            executable.verify::<RequisiteVerifier>(),
+            "VerifierError(InvalidRegister(0))"
+        );
     }
 }
 

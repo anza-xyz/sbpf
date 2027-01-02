@@ -675,7 +675,8 @@ macro_rules! test_syscall_asm {
     };
     ($source:expr, $mem:expr, ($($syscall_name:expr => $syscall:ty),*$(,)?), $context_object:expr, $expected_result:expr, run => $($run:tt)+) => {
         let mut config = Config::default();
-        for sbpf_version in [SBPFVersion::V0, SBPFVersion::V3] {
+        // The programs assume fixed stack frames
+        for &sbpf_version in SBPFVersion::ALL.iter().filter(|v| !v.manual_stack_frame_bump()) {
             config.enabled_sbpf_versions = sbpf_version..=sbpf_version;
             let mut loader = BuiltinProgram::new_loader(config.clone());
             $(test_syscall_asm!(register, loader, $syscall_name => $syscall);)*
