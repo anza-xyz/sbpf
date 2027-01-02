@@ -902,3 +902,60 @@ fn test_load_and_verify() {
         }
     }
 }
+
+#[test]
+fn test_parse_program_header_table_alignment() {
+    let ehdr_len = std::mem::size_of::<Elf64Ehdr>();
+    let base = ehdr_len as u64;
+    let buf = AlignedMemory::<{ ebpf::HOST_ALIGN }>::zero_filled(129);
+    // Offset by 1 so the pointer at `e_phoff = 71` is 8-byte aligned while the offset is not.
+    let unaligned = &buf.as_slice()[1..];
+    let base_header = Elf64::parse_file_header(unaligned).unwrap().1.clone();
+
+    for (e_phoff, e_phnum, expected) in [
+        (0, 0, Ok(())),
+        (base, 1, Ok(())),
+        (base + 1, 0, Err(ElfParserError::InvalidAlignment)),
+        (base + 4, 1, Err(ElfParserError::InvalidAlignment)),
+        (base + 7, 1, Err(ElfParserError::InvalidAlignment)),
+        (1, 0, Err(ElfParserError::Overlap)),
+        (u64::MAX, 1, Err(ElfParserError::OutOfBounds)),
+        (
+            unaligned.len() as u64 + 1,
+            0,
+            Err(ElfParserError::OutOfBounds),
+        ),
+    ] {
+        let mut header = base_header.clone();
+        header.e_phoff = e_phoff;
+        header.e_phnum = e_phnum;
+        let result = Elf64::parse_program_header_table(unaligned, 0..ehdr_len, &header).map(|_| ());
+        assert_eq!(result, expected, "e_phoff={e_phoff}, e_phnum={e_phnum}");
+    }
+}
+
+#[test]
+fn test_load_misaligned_e_phoff() {
+    let orig = std::fs::read("tests/elfs/reloc_64_64_sbpfv0.so").expect("failed to read elf file");
+    let invalid_alignment = ElfError::FailedToParse(ElfParserError::InvalidAlignment.to_string());
+
+    for (e_phoff, expected) in [
+        (64u64, None),
+        (65, Some(&invalid_alignment)),
+        (68, Some(&invalid_alignment)),
+    ] {
+        let mut elf_bytes = orig.clone();
+        LittleEndian::write_u64(
+            &mut elf_bytes[std::mem::offset_of!(Elf64Ehdr, e_phoff)..],
+            e_phoff,
+        );
+        LittleEndian::write_u16(
+            &mut elf_bytes[std::mem::offset_of!(Elf64Ehdr, e_phnum)..],
+            0,
+        );
+        assert_eq!(
+            ElfExecutable::load(&elf_bytes, loader()).err().as_ref(),
+            expected,
+        );
+    }
+}
