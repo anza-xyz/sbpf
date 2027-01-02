@@ -902,3 +902,27 @@ fn test_load_and_verify() {
         }
     }
 }
+
+#[test]
+fn test_lenient_parser_misaligned_program_header_table() {
+    let elf_bytes =
+        std::fs::read("tests/elfs/reloc_64_64_sbpfv0.so").expect("failed to read elf file");
+    let e_phoff = std::mem::offset_of!(Elf64Ehdr, e_phoff);
+    let e_phnum = std::mem::offset_of!(Elf64Ehdr, e_phnum);
+    for phoff in 64..=72u64 {
+        let mut elf_bytes = elf_bytes.clone();
+        LittleEndian::write_u64(&mut elf_bytes[e_phoff..], phoff);
+        LittleEndian::write_u16(&mut elf_bytes[e_phnum..], 0);
+        let result = ElfExecutable::load(&elf_bytes, loader()).map(|_| ());
+        if phoff % 8 == 0 {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result,
+                Err(ElfError::FailedToParse(
+                    ElfParserError::InvalidAlignment.to_string()
+                ))
+            );
+        }
+    }
+}
