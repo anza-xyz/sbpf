@@ -310,6 +310,10 @@ impl<'a> Elf64<'a> {
         check_that_there_is_no_overlap(&file_header_range, &program_header_table_range)?;
         let program_header_table =
             Self::slice_from_bytes::<Elf64Phdr>(elf_bytes, program_header_table_range.clone())?;
+        // `Elf64Phdr` is packed, so `slice_from_bytes` does not check `e_phoff` alignment.
+        if !file_header.e_phoff.is_multiple_of(8) {
+            return Err(ElfParserError::InvalidAlignment);
+        }
         Ok((program_header_table_range, program_header_table))
     }
 
